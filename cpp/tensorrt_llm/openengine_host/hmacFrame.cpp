@@ -26,6 +26,11 @@
 namespace tensorrt_llm::oehost
 {
 
+bool HmacFrame::initCryptoWithoutExitCleanup() noexcept
+{
+    return OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) == 1;
+}
+
 HmacFrame::HmacFrame(std::string key, std::size_t maxPayloadBytes)
     : mKey(std::move(key))
     , mMaxPayloadBytes(maxPayloadBytes)

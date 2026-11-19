@@ -80,6 +80,8 @@ struct GenerateConfig
     std::chrono::milliseconds cancelGrace{5000};   //!< How long a cancelled request waits for its terminal response.
     std::chrono::milliseconds watchdogPeriod{0};   //!< 0: stallTimeout / 30, clamped to [5 ms, 1 s].
     std::uint32_t maxInflight = 0;                 //!< 0: unlimited.
+    //! Tests only (V-16 positive control): cancellations are counted as sent but never reach rank0.
+    bool dropCancels = false;
 };
 
 //! Monotonic counters (D-22) plus a few gauges; all relaxed atomics.
@@ -133,7 +135,8 @@ public:
 
     //! d1-ipc-recv: one authenticated, decoded result frame.
     void onBatch(pkl::Document&& batch);
-    //! d1-ipc-recv: the lane sentinel. Every in-flight stream ends with an INTERNAL error event; later calls fail.
+    //! The lane sentinel (d1-ipc-recv), or a drain whose cancellations the engine left unanswered (main). Every
+    //! in-flight stream ends with an INTERNAL error event; later calls fail.
     void onEngineDead();
 
     enum class AbortResult
@@ -220,6 +223,9 @@ private:
     std::mutex mWatchdogMutex;
     std::condition_variable mWatchdogCv;
     bool mWatchdogStop = false;
+    //! Earliest writeSince + stallTimeout still in the future at the last tick (steady-clock ticks; max when none):
+    //! the watchdog wakes then instead of at the next period, so a stall is detected on time, not up to a period late.
+    std::atomic<SteadyClock::rep> mNextStallDue{SteadyClock::time_point::max().time_since_epoch().count()};
     std::thread mWatchdog;
 };
 

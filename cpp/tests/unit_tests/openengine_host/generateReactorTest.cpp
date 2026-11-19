@@ -472,4 +472,30 @@ TEST_F(GenerateTest, DrainCancelsInFlightRequests)
     EXPECT_EQ(generate(makeRequest("late", 1, 1)).status.error_code(), grpc::StatusCode::UNAVAILABLE);
 }
 
+TEST_F(GenerateTest, UnansweredDrainEndsStreamsWithInternal)
+{
+    // The drain's cancellations never reach rank0, as when it died: main ends what is left like the lane sentinel.
+    GenerateConfig config;
+    config.dropCancels = true;
+    start(config);
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("silent", 1000000, 1));
+    oe::GenerateResponse m;
+    ASSERT_TRUE(reader->Read(&m));
+    mRuntime->beginDrain();
+    EXPECT_FALSE(mRuntime->waitDrained(std::chrono::steady_clock::now() + 300ms));
+    EXPECT_EQ(mRuntime->getTable().size(), 1U);
+    mRuntime->onEngineDead();
+    EXPECT_EQ(mRuntime->getTable().size(), 0U);
+    oe::GenerateResponse last;
+    while (reader->Read(&m))
+    {
+        last = m;
+    }
+    EXPECT_TRUE(reader->Finish().ok());
+    ASSERT_TRUE(last.has_error());
+    EXPECT_EQ(last.error().code(), oe::ERROR_CODE_INTERNAL);
+    EXPECT_EQ(mRuntime->getCounters().abortsEngineDead.load(), 1U);
+}
+
 } // namespace

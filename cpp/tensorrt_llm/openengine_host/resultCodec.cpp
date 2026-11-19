@@ -19,7 +19,7 @@
 
 #include "tensorrt_llm/executor/serialization.h"
 
-#include <optional>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 
@@ -35,25 +35,101 @@ static_assert(static_cast<int>(tle::FinishReason::kLENGTH) == static_cast<int>(F
 static_assert(static_cast<int>(tle::FinishReason::kTIMED_OUT) == static_cast<int>(FinishReason::kTimedOut));
 static_assert(static_cast<int>(tle::FinishReason::kCANCELLED) == static_cast<int>(FinishReason::kCancelled));
 
-ResultFields decodeResultBytes(std::string_view bytes)
+namespace
 {
-    std::istringstream is{std::string(bytes)};
-    std::optional<tle::Result> decoded;
+
+//! The deserializer copies bool fields byte for byte; a byte other than 0 or 1 is not a valid bool, so it is read
+//! through its object representation and rejected before any code loads it as a bool.
+bool checkedBool(bool const& value, char const* field)
+{
+    unsigned char raw = 0;
+    std::memcpy(&raw, &value, sizeof(raw));
+    if (raw > 1)
+    {
+        throw ResultCodecError(std::string("executor::Result field ") + field + " is not a bool (byte "
+            + std::to_string(static_cast<unsigned>(raw)) + ")");
+    }
+    return raw == 1;
+}
+
+//! Walks the variable-length prefix of the serialized Result (isFinal, outputTokenIds, finishReasons, the
+//! contextPhaseParams flag) before the executor deserializer sees it: that deserializer trusts every element count,
+//! so a corrupt count makes it loop and allocate without bound. The fields after the prefix have fixed sizes.
+void checkLayout(std::string_view bytes)
+{
+    std::size_t pos = 0;
+    auto const remaining = [&] { return bytes.size() - pos; };
+    auto const need = [&](std::size_t n, char const* what)
+    {
+        if (n > remaining())
+        {
+            throw ResultCodecError(std::string("executor::Result ") + what + " runs past the end of the bytes");
+        }
+    };
+    auto const readFlag = [&](char const* what)
+    {
+        need(1, what);
+        auto const raw = static_cast<unsigned char>(bytes[pos++]);
+        if (raw > 1)
+        {
+            throw ResultCodecError(std::string("executor::Result field ") + what + " is not a bool (byte "
+                + std::to_string(static_cast<unsigned>(raw)) + ")");
+        }
+        return raw == 1;
+    };
+    auto const readCount = [&](std::size_t elementSize, char const* what)
+    {
+        std::size_t count = 0;
+        need(sizeof(count), what);
+        std::memcpy(&count, bytes.data() + pos, sizeof(count));
+        pos += sizeof(count);
+        if (count > remaining() / elementSize)
+        {
+            throw ResultCodecError(std::string("executor::Result ") + what + " count " + std::to_string(count)
+                + " exceeds the bytes left");
+        }
+        return count;
+    };
+    (void) readFlag("isFinal");
+    auto const beams = readCount(sizeof(std::size_t), "outputTokenIds");
+    for (std::size_t b = 0; b < beams; ++b)
+    {
+        auto const tokens = readCount(sizeof(tle::TokenIdType), "outputTokenIds beam");
+        pos += tokens * sizeof(tle::TokenIdType);
+    }
+    auto const reasons = readCount(sizeof(tle::FinishReason), "finishReasons");
+    pos += reasons * sizeof(tle::FinishReason);
+    if (readFlag("contextPhaseParams flag"))
+    {
+        throw ResultCodecError("executor::Result carries contextPhaseParams, which this host does not serve");
+    }
+}
+
+tle::Result deserializeChecked(std::istringstream& is)
+{
     try
     {
-        decoded = tle::Serialization::deserializeResult(is);
+        return tle::Serialization::deserializeResult(is); // constructed in place: no copy that loads the bools
     }
     catch (std::exception const& e)
     {
         throw ResultCodecError(std::string("executor::Result does not decode: ") + e.what());
     }
+}
+
+} // namespace
+
+ResultFields decodeResultBytes(std::string_view bytes)
+{
+    checkLayout(bytes);
+    std::istringstream is{std::string(bytes)};
+    tle::Result const r = deserializeChecked(is);
     if (is.fail() || is.tellg() != static_cast<std::streamoff>(bytes.size()))
     {
         throw ResultCodecError("executor::Result bytes are truncated or have trailing data");
     }
-    auto const& r = *decoded;
     ResultFields f;
-    f.isFinal = r.isFinal;
+    f.isFinal = checkedBool(r.isFinal, "isFinal");
     f.outputTokenIds.reserve(r.outputTokenIds.size());
     for (auto const& beam : r.outputTokenIds)
     {
@@ -65,7 +141,7 @@ ResultFields decodeResultBytes(std::string_view bytes)
         f.finishReasons.push_back(static_cast<std::int32_t>(reason));
     }
     f.sequenceIndex = r.sequenceIndex;
-    f.isSequenceFinal = r.isSequenceFinal;
+    f.isSequenceFinal = checkedBool(r.isSequenceFinal, "isSequenceFinal");
     f.decodingIter = r.decodingIter;
     f.avgDecodedTokensPerIter = r.avgDecodedTokensPerIter;
     f.hasContextPhaseParams = r.contextPhaseParams.has_value();

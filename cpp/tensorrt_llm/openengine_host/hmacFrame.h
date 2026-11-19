@@ -67,6 +67,12 @@ public:
 
     [[nodiscard]] std::size_t getMaxPayloadBytes() const noexcept;
 
+    //! Initializes libcrypto without its exit-time cleanup. Call from main before any thread starts: gRPC threads
+    //! that computed a MAC can still be running when exit() runs OPENSSL_cleanup, which then frees their
+    //! thread-local error state under them (double free / crash at exit). Returns false when libcrypto fails to
+    //! initialize.
+    static bool initCryptoWithoutExitCleanup() noexcept;
+
 private:
     std::string mKey;
     std::size_t mMaxPayloadBytes;

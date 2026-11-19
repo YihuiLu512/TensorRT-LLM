@@ -28,6 +28,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstring>
+
 #include <cstdio>
 
 namespace
@@ -110,6 +113,54 @@ TEST(ResultCodec, SyntheticRoundTripThroughResponseDecoder)
         EXPECT_EQ(item.cachedTokens, 11U);
         expectSameFields(item.result, expected);
     }
+}
+
+TEST(ResultCodec, RejectsBoolFieldsThatAreNotZeroOrOne)
+{
+    ResultFields f;
+    f.outputTokenIds = {{1, 2, 3}};
+    f.finishReasons = {3};
+    f.isFinal = true;
+    f.isSequenceFinal = true;
+    auto const bytes = encodeResultFields(f);
+    // Layout without perf metrics: isFinal is the first byte; isSequenceFinal precedes the last byte (the empty
+    // requestPerfMetrics flag).
+    ASSERT_EQ(bytes.front(), '\x01');
+    ASSERT_EQ(bytes[bytes.size() - 2], '\x01');
+    auto badFinal = bytes;
+    badFinal.front() = '\x2e';
+    EXPECT_THROW((void) decodeResultBytes(badFinal), ResultCodecError);
+    auto badSequenceFinal = bytes;
+    badSequenceFinal[bytes.size() - 2] = '\x2e';
+    EXPECT_THROW((void) decodeResultBytes(badSequenceFinal), ResultCodecError);
+    auto const ok = decodeResultBytes(bytes); // positive control
+    EXPECT_TRUE(ok.isFinal);
+    EXPECT_TRUE(ok.isSequenceFinal);
+}
+
+TEST(ResultCodec, RejectsCountsBeyondTheBytes)
+{
+    ResultFields f;
+    f.outputTokenIds = {{1, 2, 3}};
+    f.finishReasons = {3};
+    auto const bytes = encodeResultFields(f);
+    // Layout: isFinal (1 byte), beam count (8), first beam token count (8), 3 tokens, reason count (8), ...
+    auto setCount = [&](std::size_t offset, std::uint64_t value)
+    {
+        auto b = bytes;
+        std::memcpy(b.data() + offset, &value, sizeof(value));
+        return b;
+    };
+    std::uint64_t one = 0;
+    std::memcpy(&one, bytes.data() + 1, sizeof(one));
+    ASSERT_EQ(one, 1U); // the layout assumption holds (positive control below decodes the same bytes)
+    EXPECT_THROW((void) decodeResultBytes(setCount(1, std::uint64_t{1} << 60)), ResultCodecError);
+    EXPECT_THROW((void) decodeResultBytes(setCount(9, std::uint64_t{1} << 40)), ResultCodecError);
+    EXPECT_THROW((void) decodeResultBytes(setCount(1 + 8 + 8 + 12, ~std::uint64_t{0})), ResultCodecError);
+    auto withContext = bytes;
+    withContext[1 + 8 + 8 + 12 + 8 + 4] = '\x01'; // the contextPhaseParams flag after the one finish reason
+    EXPECT_THROW((void) decodeResultBytes(withContext), ResultCodecError);
+    EXPECT_NO_THROW((void) decodeResultBytes(bytes));
 }
 
 TEST(ResultCodec, RejectsTruncatedAndTrailingBytes)

@@ -40,6 +40,7 @@
 
 #include "openengine/v1/generation.pb.h"
 
+#include <grpc/grpc.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -52,6 +53,7 @@
 #include <memory>
 #include <pthread.h>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -96,7 +98,8 @@ std::string readFile(std::filesystem::path const& path)
     return os.str();
 }
 
-//! The Generate configuration; TLLM_D1_STALL_TIMEOUT_MS overrides the 30 s stall timeout (tests only).
+//! The Generate configuration; TLLM_D1_STALL_TIMEOUT_MS overrides the 30 s stall timeout and
+//! TLLM_D1_DEBUG_DROP_CANCELS=1 keeps cancellations from reaching rank0 (tests only).
 oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
 {
     oeh::GenerateConfig c;
@@ -105,6 +108,11 @@ oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
     {
         c.stallTimeout = std::chrono::milliseconds{std::stoll(v)};
         logEvent(LogLevel::kWarning, "stall_timeout_override", {{"ms", v}});
+    }
+    if (char const* v = std::getenv("TLLM_D1_DEBUG_DROP_CANCELS"); v != nullptr && std::string_view(v) == "1")
+    {
+        c.dropCancels = true;
+        logEvent(LogLevel::kWarning, "debug_drop_cancels", {});
     }
     return c;
 }
@@ -196,6 +204,31 @@ int main(int argc, char** argv)
     }
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
+    if (!oeh::HmacFrame::initCryptoWithoutExitCleanup())
+    {
+        logEvent(LogLevel::kError, "startup_failed", {{"error", "libcrypto initialization failed"}});
+        return kExitStartup;
+    }
+
+    // Holds the gRPC library for all of main and releases it synchronously on every return path, after every gRPC
+    // object of main is gone: gRPC's own threads are then joined before exit() runs, instead of being torn down by
+    // an asynchronous shutdown while the process exits.
+    struct GrpcLibrary
+    {
+        GrpcLibrary()
+        {
+            grpc_init();
+        }
+
+        ~GrpcLibrary()
+        {
+            grpc_shutdown_blocking();
+        }
+
+        GrpcLibrary(GrpcLibrary const&) = delete;
+        GrpcLibrary& operator=(GrpcLibrary const&) = delete;
+    } const grpcLibrary;
+
     oeh::setCurrentThreadName("d1-main");
 
     oeh::CliOptions opts;
@@ -413,6 +446,16 @@ int main(int argc, char** argv)
         control.setDraining();
         runtime.beginDrain();
         bool const drained = runtime.waitDrained(oeh::SteadyClock::now() + kDrainGrace);
+        std::size_t const leftInFlight = runtime.getTable().size();
+        if (!drained && !runtime.isEngineDead())
+        {
+            // The engine answered none of the remaining cancellations within the grace (rank0 is gone or stuck):
+            // treat it as dead so each stream left ends with an INTERNAL error event while the server still runs,
+            // instead of the UNAVAILABLE that the server shutdown would give it.
+            logEvent(LogLevel::kWarning, "drain_timeout", {{"left_in_flight", std::to_string(leftInFlight)}});
+            runtime.onEngineDead();
+            control.onEngineDead();
+        }
         auto const& c = ipc.getCounters();
         auto const flushDeadline = oeh::SteadyClock::now() + kIpcFlushGrace;
         while (c.framesSent.load() < c.requestsSubmitted.load() && oeh::SteadyClock::now() < flushDeadline)
@@ -428,7 +471,7 @@ int main(int argc, char** argv)
             diag->stop();
         }
         logEvent(LogLevel::kInfo, "drain_end",
-            {{"drained", drained ? "true" : "false"}, {"left_in_flight", std::to_string(runtime.getTable().size())}});
+            {{"drained", drained ? "true" : "false"}, {"left_in_flight", std::to_string(leftInFlight)}});
         logCounters(c, runtime.getCounters());
         exitCode = launcherGone.load() ? kExitLauncherGone : 0;
     }

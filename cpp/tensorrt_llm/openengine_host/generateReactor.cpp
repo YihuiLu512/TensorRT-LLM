@@ -166,7 +166,14 @@ void GenerateRuntime::watchdogLoop()
     std::unique_lock<std::mutex> lock(mWatchdogMutex);
     while (!mWatchdogStop)
     {
-        mWatchdogCv.wait_for(lock, period, [this] { return mWatchdogStop; });
+        SteadyClock::duration wait = period;
+        auto const due = SteadyClock::time_point(SteadyClock::duration(mNextStallDue.load()));
+        auto const now = SteadyClock::now();
+        if (due < now + wait)
+        {
+            wait = due > now ? due - now : SteadyClock::duration::zero();
+        }
+        mWatchdogCv.wait_for(lock, wait, [this] { return mWatchdogStop; });
         if (mWatchdogStop)
         {
             break;
@@ -510,14 +517,23 @@ void GenerateRuntime::watchdogTick(SteadyClock::time_point now)
             live.push_back(state);
         }
     }
+    auto nextDue = SteadyClock::time_point::max();
     for (auto const& state : live)
     {
         bool needCancel = false;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->writing && !state->finishCalled && now - state->writeSince >= mConfig.stallTimeout)
+            if (state->writing && !state->finishCalled)
             {
-                needCancel = overloadLocked(*state, OverloadReason::kStall);
+                auto const due = state->writeSince + mConfig.stallTimeout;
+                if (now >= due)
+                {
+                    needCancel = overloadLocked(*state, OverloadReason::kStall);
+                }
+                else
+                {
+                    nextDue = std::min(nextDue, due);
+                }
             }
         }
         if (needCancel)
@@ -525,6 +541,7 @@ void GenerateRuntime::watchdogTick(SteadyClock::time_point now)
             sendCancel(state->clientId);
         }
     }
+    mNextStallDue.store(nextDue.time_since_epoch().count());
     for (auto const& state : mTable.snapshot())
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -677,6 +694,12 @@ bool GenerateRuntime::waitDrained(SteadyClock::time_point deadline)
 bool GenerateRuntime::sendCancel(std::uint64_t clientId)
 {
     bool ok = false;
+    if (mConfig.dropCancels)
+    {
+        logEvent(LogLevel::kWarning, "cancel_dropped", {{"client_id", std::to_string(clientId)}});
+        mCounters.cancelsSent.fetch_add(1);
+        return true;
+    }
     try
     {
         ok = mSubmit(mEncoder.buildCancel(clientId));

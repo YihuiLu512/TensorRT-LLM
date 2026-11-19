@@ -32,3 +32,18 @@ endfunction()
 
 oehost_fuzz_target(oehost_fuzz_pickle_decoder pickleDecoderFuzz.cpp
                    oehost_pickle)
+
+# ResponseDecoder: with the host libraries the real executor::Result codec
+# decodes LlmResult._result; without them a stub codec stands in (see the
+# source).
+if(TARGET oehost_host)
+  oehost_fuzz_target(oehost_fuzz_response_decoder responseDecoderFuzz.cpp
+                     oehost_host)
+else()
+  oehost_fuzz_target(oehost_fuzz_response_decoder responseDecoderFuzz.cpp
+                     oehost_core)
+  target_sources(oehost_fuzz_response_decoder
+                 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../responseDecoder.cpp)
+  target_compile_definitions(oehost_fuzz_response_decoder
+                             PRIVATE OEHOST_FUZZ_STUB_RESULT_CODEC=1)
+endif()
