@@ -45,3 +45,45 @@ oehost_test(oehostPickleTest pickleTest.cpp)
 oehost_test(oehostPickleCorpusTest pickleCorpusTest.cpp)
 oehost_test(oehostHmacFrameTest hmacFrameTest.cpp)
 oehost_test(oehostAttachTest attachTest.cpp)
+
+# Tests of the Generate data plane: they link the host library (gRPC, ZeroMQ,
+# libtensorrt_llm for the Result codec).
+if(TARGET oehost_host)
+  function(oehost_host_test name)
+    oehost_test(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE oehost_host)
+    if(OEHOST_TRTLLM_RPATH)
+      set_target_properties(${name} PROPERTIES BUILD_RPATH
+                                               ${OEHOST_TRTLLM_RPATH})
+    endif()
+  endfunction()
+
+  oehost_host_test(oehostResponseDecoderTest responseDecoderTest.cpp)
+  oehost_host_test(oehostFormatterTest formatterTest.cpp)
+  oehost_host_test(oehostStreamTableTest streamTableTest.cpp)
+  oehost_host_test(oehostGenerateReactorTest generateReactorTest.cpp)
+endif()
+
+# RequestBuilder tests and the request corpus driver (only when the
+# request-direction sources are present, see ../../../tensorrt_llm/
+# openengine_host/CMakeLists.txt).
+if(TARGET oehost_request)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/requestBuilderTest.cpp)
+    oehost_host_test(oehostRequestBuilderTest requestBuilderTest.cpp)
+    target_link_libraries(oehostRequestBuilderTest PRIVATE oehost_request)
+  endif()
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/requestCorpusTool.cpp)
+    add_executable(oehostRequestCorpusTool requestCorpusTool.cpp)
+    target_link_libraries(oehostRequestCorpusTool PRIVATE oehost_request)
+    target_include_directories(oehostRequestCorpusTool
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(OEHOST_SANITIZE_FLAGS)
+      target_compile_options(oehostRequestCorpusTool
+                             PRIVATE ${OEHOST_SANITIZE_FLAGS})
+    endif()
+    if(OEHOST_TRTLLM_RPATH)
+      set_target_properties(oehostRequestCorpusTool
+                            PROPERTIES BUILD_RPATH ${OEHOST_TRTLLM_RPATH})
+    endif()
+  endif()
+endif()

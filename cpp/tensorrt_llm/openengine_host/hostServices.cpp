@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/openengine_host/hostServices.h"
 
+#include "tensorrt_llm/openengine_host/generateReactor.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
 #include "openengine/v1/openengine.grpc.pb.h"
@@ -52,26 +53,43 @@ public:
 class InferenceService final : public oe::Inference::CallbackService
 {
 public:
-    grpc::ServerWriteReactor<oe::GenerateResponse>* Generate(
-        grpc::CallbackServerContext* /*context*/, oe::GenerateRequest const* /*request*/) override
+    explicit InferenceService(GenerateRuntime* generate)
+        : mGenerate(generate)
     {
+    }
+
+    grpc::ServerWriteReactor<oe::GenerateResponse>* Generate(
+        grpc::CallbackServerContext* context, oe::GenerateRequest const* request) override
+    {
+        if (mGenerate != nullptr)
+        {
+            return mGenerate->generate(context, request);
+        }
         nameGrpcThreadOnce();
         return new FinishedWriter(
-            grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "trtllm-openengine-host: Generate is not implemented yet"));
+            grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "trtllm-openengine-host: Generate is not configured"));
     }
+
+private:
+    GenerateRuntime* mGenerate;
 };
 
 } // namespace
 
 struct HostServices::Impl
 {
+    explicit Impl(GenerateRuntime* generate)
+        : inference(generate)
+    {
+    }
+
     InferenceService inference;
     oe::Control::CallbackService control; // every method answers UNIMPLEMENTED
     std::unique_ptr<grpc::Server> server;
 };
 
-HostServices::HostServices()
-    : mImpl(std::make_unique<Impl>())
+HostServices::HostServices(GenerateRuntime* generate)
+    : mImpl(std::make_unique<Impl>(generate))
 {
 }
 

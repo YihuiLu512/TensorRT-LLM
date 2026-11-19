@@ -1,0 +1,651 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "tensorrt_llm/openengine_host/generateReactor.h"
+
+#include "tensorrt_llm/openengine_host/hostLog.h"
+
+#include <grpcpp/server_context.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace tensorrt_llm::oehost
+{
+
+namespace oe = openengine::v1;
+
+namespace
+{
+
+constexpr char const* kStallMessage = "response consumer stalled";
+constexpr char const* kEngineDeadMessage = "the engine is shut down";
+constexpr std::uint64_t kLogEveryNth = 1000;
+
+//! One Generate call. Lives until OnDone; the stream state outlives it while a cancelled request drains.
+class GenerateReactor final : public grpc::ServerWriteReactor<oe::GenerateResponse>, public StreamSink
+{
+public:
+    explicit GenerateReactor(GenerateRuntime* runtime)
+        : mRuntime(runtime)
+    {
+    }
+
+    void bind(std::shared_ptr<StreamState> state)
+    {
+        mState = std::move(state);
+    }
+
+    void startWrite(oe::GenerateResponse const* message) override
+    {
+        StartWrite(message);
+    }
+
+    void finish(grpc::Status status) override
+    {
+        Finish(std::move(status));
+    }
+
+    void OnWriteDone(bool ok) override
+    {
+        if (mState)
+        {
+            mRuntime->onWriteDone(mState, ok);
+        }
+    }
+
+    void OnCancel() override
+    {
+        if (mState)
+        {
+            mRuntime->onRpcCancel(mState);
+        }
+    }
+
+    void OnDone() override
+    {
+        if (mState)
+        {
+            mRuntime->onRpcDone(mState);
+        }
+        delete this;
+    }
+
+private:
+    GenerateRuntime* mRuntime;
+    std::shared_ptr<StreamState> mState;
+};
+
+void countAndLog(std::atomic<std::uint64_t>& counter, LogLevel level, char const* event, LogFields fields)
+{
+    auto const n = counter.fetch_add(1) + 1;
+    if (n == 1 || n % kLogEveryNth == 0)
+    {
+        fields.emplace_back("count", std::to_string(n));
+        logEvent(level, event, fields);
+    }
+}
+
+void raiseMax(std::atomic<std::uint64_t>& value, std::uint64_t candidate)
+{
+    auto current = value.load(std::memory_order_relaxed);
+    while (candidate > current && !value.compare_exchange_weak(current, candidate, std::memory_order_relaxed))
+    {
+    }
+}
+
+std::chrono::milliseconds watchdogPeriod(GenerateConfig const& c)
+{
+    if (c.watchdogPeriod.count() > 0)
+    {
+        return c.watchdogPeriod;
+    }
+    return std::clamp(c.stallTimeout / 30, std::chrono::milliseconds{5}, std::chrono::milliseconds{1000});
+}
+
+} // namespace
+
+GenerateRuntime::GenerateRuntime(RequestEncoder encoder, FormatDefaults formatDefaults, ResponseDecoder decoder,
+    Submit submit, GenerateConfig config)
+    : mEncoder(std::move(encoder))
+    , mFormatDefaults(std::move(formatDefaults))
+    , mDecoder(std::move(decoder))
+    , mSubmit(std::move(submit))
+    , mConfig(config)
+{
+}
+
+GenerateRuntime::~GenerateRuntime()
+{
+    stop();
+}
+
+void GenerateRuntime::start()
+{
+    if (mWatchdog.joinable())
+    {
+        return;
+    }
+    mWatchdogStop = false;
+    mWatchdog = std::thread([this] { watchdogLoop(); });
+}
+
+void GenerateRuntime::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(mWatchdogMutex);
+        mWatchdogStop = true;
+    }
+    mWatchdogCv.notify_all();
+    if (mWatchdog.joinable())
+    {
+        mWatchdog.join();
+    }
+}
+
+void GenerateRuntime::watchdogLoop()
+{
+    setCurrentThreadName("d1-watchdog");
+    auto const period = watchdogPeriod(mConfig);
+    std::unique_lock<std::mutex> lock(mWatchdogMutex);
+    while (!mWatchdogStop)
+    {
+        mWatchdogCv.wait_for(lock, period, [this] { return mWatchdogStop; });
+        if (mWatchdogStop)
+        {
+            break;
+        }
+        lock.unlock();
+        watchdogTick(SteadyClock::now());
+        lock.lock();
+    }
+}
+
+grpc::ServerWriteReactor<oe::GenerateResponse>* GenerateRuntime::generate(
+    grpc::CallbackServerContext* /*context*/, oe::GenerateRequest const* request)
+{
+    nameGrpcThreadOnce();
+    mCounters.received.fetch_add(1);
+    auto* reactor = new GenerateReactor(this);
+    auto reject = [this, reactor](grpc::StatusCode code, std::string message)
+    {
+        mCounters.rejected.fetch_add(1);
+        reactor->Finish(grpc::Status(code, std::move(message)));
+        return reactor;
+    };
+    if (mDraining.load())
+    {
+        return reject(grpc::StatusCode::UNAVAILABLE, "trtllm-openengine-host is shutting down");
+    }
+    if (mEngineDead.load())
+    {
+        return reject(grpc::StatusCode::INTERNAL, kEngineDeadMessage);
+    }
+    auto const& requestId = request->request_id();
+    if (requestId.empty())
+    {
+        return reject(grpc::StatusCode::INVALID_ARGUMENT, "request_id must be non-empty");
+    }
+    auto const clientId = mTable.nextClientId();
+    if (!mTable.reserveRequestId(requestId, clientId))
+    {
+        return reject(grpc::StatusCode::ALREADY_EXISTS, "request_id '" + requestId + "' is already active");
+    }
+    if (mConfig.maxInflight > 0 && mTable.size() >= mConfig.maxInflight)
+    {
+        mTable.releaseRequestId(requestId, clientId);
+        return reject(grpc::StatusCode::RESOURCE_EXHAUSTED, "too many requests in flight");
+    }
+    EngineRequest built;
+    try
+    {
+        built = mEncoder.build(*request, clientId);
+    }
+    catch (std::exception const& e)
+    {
+        built.status = grpc::Status(grpc::StatusCode::INTERNAL, e.what());
+    }
+    if (!built.status.ok())
+    {
+        mTable.releaseRequestId(requestId, clientId);
+        mCounters.rejected.fetch_add(1);
+        reactor->Finish(built.status);
+        return reactor;
+    }
+    auto state = std::make_shared<StreamState>(clientId, deriveFormatParams(*request, mFormatDefaults));
+    reactor->bind(state);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->sink = reactor;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mLiveMutex);
+        mLive.emplace(state.get(), state);
+    }
+    mTable.insert(state);
+    if (!mSubmit(std::move(built.pickle)))
+    {
+        mCounters.submitFailed.fetch_add(1);
+        mTable.remove(clientId);
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->engineDone = true;
+        finishLocked(*state, grpc::Status(grpc::StatusCode::INTERNAL, "failed to submit the request to the engine"));
+        return reactor;
+    }
+    mCounters.hr.fetch_add(1);
+    mCounters.accepted.fetch_add(1);
+    return reactor;
+}
+
+void GenerateRuntime::onBatch(pkl::Document&& batch)
+{
+    mCounters.hf.fetch_add(1);
+    auto const decoded = mDecoder.decode(batch.getRoot());
+    for (auto const& reason : decoded.unroutable)
+    {
+        countAndLog(mCounters.unroutable, LogLevel::kWarning, "response_unroutable", {{"reason", reason}});
+    }
+    for (auto const& item : decoded.items)
+    {
+        mCounters.hd.fetch_add(1);
+        dispatch(item);
+    }
+}
+
+void GenerateRuntime::dispatch(ResponseItem const& item)
+{
+    auto state = mTable.find(item.clientId);
+    if (!state)
+    {
+        countAndLog(
+            mCounters.lateResponses, LogLevel::kDebug, "response_late", {{"client_id", std::to_string(item.clientId)}});
+        return;
+    }
+    auto& s = *state;
+    bool needCancel = false;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        bool const terminalItem = item.kind == ResponseItem::Kind::kError || item.isFinal;
+        if (s.engineDone || s.cancelPending)
+        {
+            if (terminalItem)
+            {
+                s.engineDone = true;
+                s.cancelPending = false;
+                mTable.remove(s.clientId);
+            }
+            return;
+        }
+        if (item.kind == ResponseItem::Kind::kError && item.hostDecodeError)
+        {
+            countAndLog(mCounters.decodeErrors, LogLevel::kError, "response_decode_error",
+                {{"request_id", s.requestId}, {"error", item.errorMessage}});
+        }
+        StreamFormatter::Output out;
+        s.formatter.format(item, out);
+        auto const usage = s.formatter.usage();
+        for (auto& message : out.messages)
+        {
+            if (!enqueueLocked(s, OutboundMessage{std::move(message), false, usage}))
+            {
+                needCancel = overloadLocked(s, OverloadReason::kQueueFull);
+                break;
+            }
+        }
+        if (out.terminal && !s.stalled)
+        {
+            s.terminalQueued = true;
+            s.engineDone = true;
+            mTable.remove(s.clientId);
+            bool const failed = item.kind == ResponseItem::Kind::kError || out.abortEngine;
+            (failed ? mCounters.engineErrors : mCounters.completed).fetch_add(1);
+            if (out.abortEngine)
+            {
+                needCancel = true;
+                mCounters.abortsHostError.fetch_add(1);
+            }
+            if (!s.queue.empty())
+            {
+                s.queue.back().terminal = true;
+            }
+            else if (s.writing)
+            {
+                s.current.terminal = true; // only the flag; gRPC reads the message, not this struct field
+            }
+            else
+            {
+                finishLocked(s, grpc::Status::OK);
+            }
+        }
+        pumpLocked(s);
+    }
+    if (needCancel)
+    {
+        sendCancel(s.clientId);
+    }
+}
+
+bool GenerateRuntime::enqueueLocked(StreamState& s, OutboundMessage msg)
+{
+    if (s.queue.size() >= mConfig.maxQueuedMessages)
+    {
+        return false;
+    }
+    s.queue.push_back(std::move(msg));
+    if (s.queue.size() > s.maxDepth)
+    {
+        s.maxDepth = s.queue.size();
+        raiseMax(mCounters.maxQueueDepth, s.maxDepth);
+    }
+    return true;
+}
+
+void GenerateRuntime::pumpLocked(StreamState& s)
+{
+    if (s.writing || s.finishCalled || s.sink == nullptr || s.queue.empty())
+    {
+        return;
+    }
+    s.current = std::move(s.queue.front());
+    s.queue.pop_front();
+    s.writing = true;
+    s.writeSince = SteadyClock::now();
+    s.sink->startWrite(&s.current.message);
+}
+
+void GenerateRuntime::finishLocked(StreamState& s, grpc::Status status)
+{
+    if (s.finishCalled || s.sink == nullptr)
+    {
+        return;
+    }
+    s.finishCalled = true;
+    s.sink->finish(std::move(status));
+}
+
+bool GenerateRuntime::overloadLocked(StreamState& s, OverloadReason reason)
+{
+    if (s.stalled || s.finishCalled || s.sink == nullptr)
+    {
+        return false;
+    }
+    s.stalled = true;
+    auto const usage = s.writing ? s.current.usage : s.formatter.usage();
+    s.queue.clear();
+    if (s.writing)
+    {
+        s.current.terminal = false; // the error event follows it
+    }
+    s.queue.push_back(OutboundMessage{
+        makeErrorResponse(s.requestId, kStallMessage, usage, oe::ERROR_CODE_OVERLOADED, true), true, usage});
+    s.terminalQueued = true;
+    bool const needCancel = !s.engineDone;
+    s.engineDone = true;
+    s.cancelPending = false;
+    mTable.remove(s.clientId);
+    mTable.releaseRequestId(s.requestId, s.clientId);
+    if (reason == OverloadReason::kStall)
+    {
+        mCounters.stalls.fetch_add(1);
+        mCounters.abortsStall.fetch_add(1);
+    }
+    else
+    {
+        mCounters.abortsQueueFull.fetch_add(1);
+    }
+    logEvent(LogLevel::kWarning, "stream_overloaded",
+        {{"request_id", s.requestId}, {"reason", reason == OverloadReason::kStall ? "stall" : "queue_full"},
+            {"written", std::to_string(s.written)}});
+    pumpLocked(s);
+    return needCancel;
+}
+
+void GenerateRuntime::onWriteDone(std::shared_ptr<StreamState> const& state, bool ok)
+{
+    auto& s = *state;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.writing = false;
+    if (!ok)
+    {
+        return; // the RPC is broken; OnCancel / OnDone follow
+    }
+    mCounters.hs.fetch_add(1);
+    ++s.written;
+    if (s.current.terminal)
+    {
+        finishLocked(s, grpc::Status::OK);
+        return;
+    }
+    pumpLocked(s);
+}
+
+void GenerateRuntime::onRpcCancel(std::shared_ptr<StreamState> const& state)
+{
+    auto& s = *state;
+    bool needCancel = false;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.queue.clear();
+        if (!s.engineDone && !s.cancelPending)
+        {
+            needCancel = true;
+            s.cancelPending = true;
+            s.cancelDeadline = SteadyClock::now() + mConfig.cancelGrace;
+            mCounters.abortsClientCancel.fetch_add(1);
+        }
+        finishLocked(s, grpc::Status(grpc::StatusCode::CANCELLED, "cancelled"));
+    }
+    mTable.releaseRequestId(s.requestId, s.clientId);
+    if (needCancel)
+    {
+        sendCancel(s.clientId);
+    }
+}
+
+void GenerateRuntime::onRpcDone(std::shared_ptr<StreamState> const& state)
+{
+    auto& s = *state;
+    bool needCancel = false;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.sink = nullptr;
+        s.queue.clear();
+        if (!s.engineDone && !s.cancelPending)
+        {
+            needCancel = true;
+            s.cancelPending = true;
+            s.cancelDeadline = SteadyClock::now() + mConfig.cancelGrace;
+            mCounters.abortsClientCancel.fetch_add(1);
+        }
+    }
+    mTable.releaseRequestId(s.requestId, s.clientId);
+    {
+        std::lock_guard<std::mutex> lock(mLiveMutex);
+        mLive.erase(state.get());
+    }
+    if (needCancel)
+    {
+        sendCancel(s.clientId);
+    }
+}
+
+void GenerateRuntime::watchdogTick(SteadyClock::time_point now)
+{
+    std::vector<std::shared_ptr<StreamState>> live;
+    {
+        std::lock_guard<std::mutex> lock(mLiveMutex);
+        live.reserve(mLive.size());
+        for (auto const& [ptr, state] : mLive)
+        {
+            live.push_back(state);
+        }
+    }
+    for (auto const& state : live)
+    {
+        bool needCancel = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->writing && !state->finishCalled && now - state->writeSince >= mConfig.stallTimeout)
+            {
+                needCancel = overloadLocked(*state, OverloadReason::kStall);
+            }
+        }
+        if (needCancel)
+        {
+            sendCancel(state->clientId);
+        }
+    }
+    for (auto const& state : mTable.snapshot())
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->cancelPending && now >= state->cancelDeadline)
+        {
+            state->cancelPending = false;
+            state->engineDone = true;
+            mTable.remove(state->clientId);
+            countAndLog(mCounters.cancelTimeouts, LogLevel::kWarning, "cancel_timeout",
+                {{"request_id", state->requestId}, {"client_id", std::to_string(state->clientId)}});
+        }
+    }
+}
+
+void GenerateRuntime::onEngineDead()
+{
+    mEngineDead.store(true);
+    std::size_t ended = 0;
+    for (auto const& state : mTable.snapshot())
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->engineDone)
+        {
+            continue;
+        }
+        state->engineDone = true;
+        mTable.remove(state->clientId);
+        if (state->cancelPending)
+        {
+            state->cancelPending = false;
+            continue;
+        }
+        ++ended;
+        mCounters.abortsEngineDead.fetch_add(1);
+        if (!state->terminalQueued && !state->finishCalled && state->sink != nullptr)
+        {
+            auto const usage = state->formatter.usage();
+            state->queue.push_back(
+                OutboundMessage{makeErrorResponse(state->requestId, kEngineDeadMessage, usage), true, usage});
+            state->terminalQueued = true;
+            pumpLocked(*state);
+        }
+    }
+    logEvent(LogLevel::kError, "engine_dead", {{"streams_ended", std::to_string(ended)}});
+}
+
+bool GenerateRuntime::abortRequest(std::string const& requestId)
+{
+    auto const clientId = mTable.findRequestId(requestId);
+    if (!clientId)
+    {
+        return false;
+    }
+    auto state = mTable.find(*clientId);
+    if (!state)
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->engineDone || state->cancelPending)
+        {
+            return false;
+        }
+    }
+    mCounters.abortsControl.fetch_add(1);
+    sendCancel(*clientId);
+    return true;
+}
+
+void GenerateRuntime::beginDrain()
+{
+    mDraining.store(true);
+    std::vector<std::uint64_t> toCancel;
+    for (auto const& state : mTable.snapshot())
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->engineDone && !state->cancelPending)
+        {
+            toCancel.push_back(state->clientId);
+        }
+    }
+    for (auto const id : toCancel)
+    {
+        mCounters.abortsShutdown.fetch_add(1);
+        sendCancel(id);
+    }
+    logEvent(LogLevel::kInfo, "drain_begin", {{"cancelled", std::to_string(toCancel.size())}});
+}
+
+bool GenerateRuntime::waitDrained(SteadyClock::time_point deadline)
+{
+    while (mTable.size() > 0)
+    {
+        if (SteadyClock::now() >= deadline)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return true;
+}
+
+void GenerateRuntime::sendCancel(std::uint64_t clientId)
+{
+    bool ok = false;
+    try
+    {
+        ok = mSubmit(mEncoder.buildCancel(clientId));
+    }
+    catch (std::exception const& e)
+    {
+        logEvent(
+            LogLevel::kError, "cancel_build_failed", {{"client_id", std::to_string(clientId)}, {"error", e.what()}});
+    }
+    (ok ? mCounters.cancelsSent : mCounters.cancelsRefused).fetch_add(1);
+}
+
+GenerateCounters const& GenerateRuntime::getCounters() const noexcept
+{
+    return mCounters;
+}
+
+StreamTable const& GenerateRuntime::getTable() const noexcept
+{
+    return mTable;
+}
+
+std::size_t GenerateRuntime::liveStreams() const
+{
+    std::lock_guard<std::mutex> lock(mLiveMutex);
+    return mLive.size();
+}
+
+bool GenerateRuntime::isEngineDead() const noexcept
+{
+    return mEngineDead.load();
+}
+
+} // namespace tensorrt_llm::oehost

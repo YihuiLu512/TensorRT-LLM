@@ -100,12 +100,43 @@ if(OEHOST_BUILD_HOST)
   oehost_generate_protos(oehost_proto)
   oehost_target_options(oehost_proto)
 
-  add_executable(
-    trtllm-openengine-host main.cpp cliOptions.cpp hostLog.cpp hostServices.cpp
-                           ipcChannel.cpp resultCodec.cpp)
-  target_link_libraries(
-    trtllm-openengine-host PRIVATE oehost_core oehost_proto oehost::zmq
-                                   oehost::trtllm Threads::Threads)
+  # Everything but main(), so that the unit tests link the same code.
+  add_library(
+    oehost_host STATIC
+    cliOptions.cpp
+    formatter.cpp
+    generateReactor.cpp
+    hostLog.cpp
+    hostServices.cpp
+    ipcChannel.cpp
+    responseDecoder.cpp
+    resultCodec.cpp
+    streamTable.cpp)
+  target_link_libraries(oehost_host PUBLIC oehost_core oehost_proto oehost::zmq
+                                           oehost::trtllm Threads::Threads)
+  set_target_properties(oehost_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  oehost_target_options(oehost_host)
+
+  # RequestBuilder (request direction) sources.
+  set(OEHOST_REQUEST_SOURCES)
+  foreach(_src requestBuilder.cpp requestRules.cpp)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_src})
+      list(APPEND OEHOST_REQUEST_SOURCES ${_src})
+    endif()
+  endforeach()
+  if(OEHOST_REQUEST_SOURCES)
+    add_library(oehost_request STATIC ${OEHOST_REQUEST_SOURCES})
+    target_link_libraries(oehost_request PUBLIC oehost_host)
+    set_target_properties(oehost_request PROPERTIES POSITION_INDEPENDENT_CODE
+                                                    ON)
+    oehost_target_options(oehost_request)
+  endif()
+endif()
+
+if(OEHOST_BUILD_HOST AND TARGET oehost_request)
+  add_executable(trtllm-openengine-host main.cpp)
+  target_link_libraries(trtllm-openengine-host PRIVATE oehost_host
+                                                       oehost_request)
   oehost_target_options(trtllm-openengine-host)
   execute_process(
     COMMAND git -C ${OEHOST_REPO_ROOT} rev-parse --short=10 HEAD
@@ -125,6 +156,9 @@ if(OEHOST_BUILD_HOST)
   if(NOT OEHOST_STANDALONE)
     install(TARGETS trtllm-openengine-host RUNTIME DESTINATION bin)
   endif()
+elseif(OEHOST_BUILD_HOST)
+  message(WARNING "openengine_host: requestBuilder.cpp is missing; "
+                  "trtllm-openengine-host is not built")
 endif()
 
 if(OEHOST_BUILD_FUZZERS)

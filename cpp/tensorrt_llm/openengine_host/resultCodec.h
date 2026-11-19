@@ -20,9 +20,54 @@
 //! Link to libtensorrt_llm's executor::Serialization, the codec of LlmResult._result bytes.
 
 #include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace tensorrt_llm::oehost
 {
+
+//! executor::FinishReason values (cpp/include/tensorrt_llm/executor/types.h); a separate enum so that code which only
+//! formats results does not need the TRT-LLM headers (resultCodec.cpp checks that the values agree).
+enum class FinishReason : std::int32_t
+{
+    kNotFinished = 0,
+    kEndId = 1,
+    kStopWords = 2,
+    kLength = 3,
+    kTimedOut = 4,
+    kCancelled = 5,
+};
+
+//! The fields of an executor::Result that the host reads, plus presence flags for the optional ones.
+struct ResultFields
+{
+    bool isFinal = false;
+    std::vector<std::vector<std::int32_t>> outputTokenIds; //!< Per beam; streaming: the tokens new in this step.
+    std::vector<std::int32_t> finishReasons;               //!< Raw FinishReason values, per beam.
+    std::int32_t sequenceIndex = 0;
+    bool isSequenceFinal = false;
+    std::int32_t decodingIter = 0;
+    float avgDecodedTokensPerIter = 0.0F;
+    bool hasContextPhaseParams = false;
+    bool hasRequestPerfMetrics = false;
+};
+
+class ResultCodecError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+//! Decodes LlmResult._result bytes with executor::Serialization::deserializeResult. Throws ResultCodecError when the
+//! bytes do not decode or are not consumed exactly.
+[[nodiscard]] ResultFields decodeResultBytes(std::string_view bytes);
+
+//! Inverse of decodeResultBytes for tests. withPerfMetrics attaches a default RequestPerfMetrics; the other presence
+//! flags are ignored (context phase params are never set).
+[[nodiscard]] std::string encodeResultFields(ResultFields const& fields, bool withPerfMetrics = false);
 
 //! Startup self-check: serializes an executor::Result through libtensorrt_llm and reads it back. Returns the
 //! serialized size; throws std::runtime_error when the round trip does not reproduce the result.
