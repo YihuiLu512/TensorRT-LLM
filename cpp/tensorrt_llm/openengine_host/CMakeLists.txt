@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved. SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
+# trtllm-openengine-host: C++ OpenEngine engine host that attaches to rank0 as a
+# multi-frontend "classic" frontend. Two ways to build it:
+#
+# * In tree: configure cpp/ with -DBUILD_OPENENGINE_HOST=ON (default OFF; OFF
+#   leaves the regular build untouched). Links the tensorrt_llm target.
+# * Standalone: use this directory as the CMake source dir. It takes headers and
+#   .proto files from the source tree and links an installed libtensorrt_llm.so
+#   (OEHOST_TRTLLM_LIB), so the host builds without compiling TRT-LLM.
+#
+# gRPC / protobuf: find_package(gRPC CONFIG) first (pass -DCMAKE_PREFIX_PATH=
+# <prebuilt prefix> in development); when not found, the "grpc" entry of
+# 3rdparty/fetch_content.json is fetched and built (protobuf and abseil come
+# from its submodules). OEHOST_BUILD_HOST=OFF builds only the dependency-free
+# libraries and their tests.
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  cmake_minimum_required(VERSION 3.25)
+  project(trtllm_openengine_host LANGUAGES CXX)
+  set(OEHOST_STANDALONE ON)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  get_filename_component(OEHOST_REPO_ROOT
+                         "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+  option(OEHOST_BUILD_TESTS "Build the openengine_host unit tests" ON)
+else()
+  set(OEHOST_STANDALONE OFF)
+  set(OEHOST_REPO_ROOT "${TRT_LLM_ROOT_DIR}")
+  set(OEHOST_BUILD_TESTS ${BUILD_TESTS})
+endif()
+
+option(OEHOST_BUILD_HOST
+       "Build trtllm-openengine-host (needs gRPC, ZeroMQ, libtensorrt_llm)" ON)
+option(OEHOST_BUILD_FUZZERS
+       "Build fuzz targets (libFuzzer with Clang, corpus replay otherwise)" OFF)
+set(OEHOST_SANITIZE
+    ""
+    CACHE
+      STRING
+      "Sanitizers for the openengine_host targets only, e.g. address;undefined")
+set(OEHOST_TRTLLM_LIB
+    "/usr/local/lib/python3.12/dist-packages/tensorrt_llm/libs/libtensorrt_llm.so"
+    CACHE FILEPATH "Standalone build: installed libtensorrt_llm.so to link")
+
+include(FetchContent)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/oehostDependencies.cmake)
+
+# Sanitizer flags are scoped to the targets defined here and in the tests.
+set(OEHOST_SANITIZE_FLAGS)
+if(OEHOST_SANITIZE)
+  string(REPLACE ";" "," _oehost_san "${OEHOST_SANITIZE}")
+  set(OEHOST_SANITIZE_FLAGS -fsanitize=${_oehost_san} -fno-omit-frame-pointer
+                            -fno-sanitize-recover=all)
+endif()
+
+function(oehost_target_options target)
+  target_compile_features(${target} PUBLIC cxx_std_20)
+  if(OEHOST_BUILD_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Coverage feedback for libFuzzer from the libraries, not only the target.
+    target_compile_options(${target} PRIVATE -fsanitize=fuzzer-no-link)
+  endif()
+  if(OEHOST_SANITIZE_FLAGS)
+    target_compile_options(${target} PRIVATE ${OEHOST_SANITIZE_FLAGS})
+    target_link_options(${target} PUBLIC ${OEHOST_SANITIZE_FLAGS})
+  endif()
+endfunction()
+
+set(OEHOST_INCLUDE_ROOT "${OEHOST_REPO_ROOT}/cpp")
+
+# Pickle subset: no dependencies.
+add_library(oehost_pickle STATIC pickle/ast.cpp pickle/decoder.cpp
+                                 pickle/encoder.cpp)
+target_include_directories(oehost_pickle PUBLIC ${OEHOST_INCLUDE_ROOT})
+set_target_properties(oehost_pickle PROPERTIES POSITION_INDEPENDENT_CODE ON)
+oehost_target_options(oehost_pickle)
+
+# IPC frame signing and attach configuration.
+add_library(oehost_core STATIC hmacFrame.cpp attach.cpp)
+target_link_libraries(oehost_core PUBLIC oehost_pickle OpenSSL::Crypto
+                                         oehost::json)
+set_target_properties(oehost_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+oehost_target_options(oehost_core)
+
+if(OEHOST_BUILD_HOST)
+  oehost_generate_protos(oehost_proto)
+  oehost_target_options(oehost_proto)
+
+  add_executable(
+    trtllm-openengine-host main.cpp cliOptions.cpp hostLog.cpp hostServices.cpp
+                           ipcChannel.cpp resultCodec.cpp)
+  target_link_libraries(
+    trtllm-openengine-host PRIVATE oehost_core oehost_proto oehost::zmq
+                                   oehost::trtllm Threads::Threads)
+  oehost_target_options(trtllm-openengine-host)
+  execute_process(
+    COMMAND git -C ${OEHOST_REPO_ROOT} rev-parse --short=10 HEAD
+    OUTPUT_VARIABLE _oehost_sha
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(NOT _oehost_sha)
+    set(_oehost_sha unknown)
+  endif()
+  string(REPLACE ";" "," _oehost_san_info "${OEHOST_SANITIZE}")
+  target_compile_definitions(
+    trtllm-openengine-host PRIVATE OEHOST_GIT_SHA="${_oehost_sha}"
+                                   OEHOST_SANITIZE_INFO="${_oehost_san_info}")
+  if(OEHOST_TRTLLM_RPATH)
+    set_target_properties(trtllm-openengine-host
+                          PROPERTIES BUILD_RPATH ${OEHOST_TRTLLM_RPATH})
+  endif()
+  if(NOT OEHOST_STANDALONE)
+    install(TARGETS trtllm-openengine-host RUNTIME DESTINATION bin)
+  endif()
+endif()
+
+if(OEHOST_BUILD_FUZZERS)
+  add_subdirectory(fuzz)
+endif()
+
+if(OEHOST_STANDALONE AND OEHOST_BUILD_TESTS)
+  enable_testing()
+  oehost_standalone_gtest_support()
+  add_subdirectory(${OEHOST_REPO_ROOT}/cpp/tests/unit_tests/openengine_host
+                   ${CMAKE_BINARY_DIR}/tests)
+endif()
