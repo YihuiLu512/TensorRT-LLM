@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,10 +44,23 @@ namespace tensorrt_llm::oehost
 //! gRPC invocation metadata of a Generate call, in arrival order (key, value).
 using RequestMetadata = std::vector<std::pair<std::string, std::string>>;
 
+//! SamplingParams values of a built frame that the response side needs, read back from the frame's own tree, so they
+//! are exactly what rank0 receives (the R4 stop-token merge is done once, in RequestBuilder).
+struct DerivedParams
+{
+    int64_t endId = -1;                  //!< SamplingParams.end_id (the template's, i.e. the tokenizer eos).
+    std::vector<int64_t> stopTokenIds;   //!< SamplingParams.stop_token_ids after the merge; empty when None.
+    bool includeStopStrInOutput = false; //!< SamplingParams.include_stop_str_in_output.
+    bool ignoreEos = false;              //!< SamplingParams.ignore_eos (rank0 then drops end_id and stop words).
+    std::optional<uint32_t> maxTokens;   //!< SamplingParams.max_tokens; nullopt is None (rank0 deduces it).
+    uint32_t promptTokens = 0;           //!< len(prompt_token_ids).
+};
+
 struct BuildResult
 {
     grpc::Status status;
-    std::string frame; //!< Pickle bytes (protocol 4) without HMAC; empty unless status.ok().
+    std::string frame;     //!< Pickle bytes (protocol 4) without HMAC; empty unless status.ok().
+    DerivedParams derived; //!< Set when status.ok().
 };
 
 class RequestBuilderImpl;
