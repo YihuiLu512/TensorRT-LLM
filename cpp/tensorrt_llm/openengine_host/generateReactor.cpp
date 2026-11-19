@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/openengine_host/generateReactor.h"
 
+#include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
 #include <grpcpp/server_context.h>
@@ -62,6 +63,7 @@ public:
 
     void OnWriteDone(bool ok) override
     {
+        nameGrpcThreadOnce();
         if (mState)
         {
             mRuntime->onWriteDone(mState, ok);
@@ -70,6 +72,7 @@ public:
 
     void OnCancel() override
     {
+        nameGrpcThreadOnce();
         if (mState)
         {
             mRuntime->onRpcCancel(mState);
@@ -78,6 +81,7 @@ public:
 
     void OnDone() override
     {
+        nameGrpcThreadOnce();
         if (mState)
         {
             mRuntime->onRpcDone(mState);
@@ -119,10 +123,8 @@ std::chrono::milliseconds watchdogPeriod(GenerateConfig const& c)
 
 } // namespace
 
-GenerateRuntime::GenerateRuntime(RequestEncoder encoder, FormatDefaults formatDefaults, ResponseDecoder decoder,
-    Submit submit, GenerateConfig config)
+GenerateRuntime::GenerateRuntime(RequestEncoder encoder, ResponseDecoder decoder, Submit submit, GenerateConfig config)
     : mEncoder(std::move(encoder))
-    , mFormatDefaults(std::move(formatDefaults))
     , mDecoder(std::move(decoder))
     , mSubmit(std::move(submit))
     , mConfig(config)
@@ -176,7 +178,7 @@ void GenerateRuntime::watchdogLoop()
 }
 
 grpc::ServerWriteReactor<oe::GenerateResponse>* GenerateRuntime::generate(
-    grpc::CallbackServerContext* /*context*/, oe::GenerateRequest const* request)
+    grpc::CallbackServerContext* context, oe::GenerateRequest const* request)
 {
     nameGrpcThreadOnce();
     mCounters.received.fetch_add(1);
@@ -210,10 +212,21 @@ grpc::ServerWriteReactor<oe::GenerateResponse>* GenerateRuntime::generate(
         mTable.releaseRequestId(requestId, clientId);
         return reject(grpc::StatusCode::RESOURCE_EXHAUSTED, "too many requests in flight");
     }
+    // Invocation metadata (traceparent / tracestate, openengine-* checks). grpc++ keeps it in a multimap: entries are
+    // ordered by key, and by arrival only among equal keys.
+    RequestMetadata metadata;
+    if (context != nullptr)
+    {
+        for (auto const& [key, value] : context->client_metadata())
+        {
+            metadata.emplace_back(std::string(key.data(), key.size()), std::string(value.data(), value.size()));
+        }
+    }
     EngineRequest built;
+    injectPoint(InjectSite::kHr);
     try
     {
-        built = mEncoder.build(*request, clientId);
+        built = mEncoder.build(*request, clientId, metadata);
     }
     catch (std::exception const& e)
     {
@@ -226,7 +239,8 @@ grpc::ServerWriteReactor<oe::GenerateResponse>* GenerateRuntime::generate(
         reactor->Finish(built.status);
         return reactor;
     }
-    auto state = std::make_shared<StreamState>(clientId, deriveFormatParams(*request, mFormatDefaults));
+    built.params.requestId = requestId;
+    auto state = std::make_shared<StreamState>(clientId, std::move(built.params));
     reactor->bind(state);
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -262,6 +276,7 @@ void GenerateRuntime::onBatch(pkl::Document&& batch)
     for (auto const& item : decoded.items)
     {
         mCounters.hd.fetch_add(1);
+        injectPoint(InjectSite::kHd);
         dispatch(item);
     }
 }
@@ -363,6 +378,7 @@ void GenerateRuntime::pumpLocked(StreamState& s)
     s.current = std::move(s.queue.front());
     s.queue.pop_front();
     s.writing = true;
+    injectPoint(InjectSite::kHs);
     s.writeSince = SteadyClock::now();
     s.sink->startWrite(&s.current.message);
 }
@@ -555,28 +571,74 @@ void GenerateRuntime::onEngineDead()
     logEvent(LogLevel::kError, "engine_dead", {{"streams_ended", std::to_string(ended)}});
 }
 
-bool GenerateRuntime::abortRequest(std::string const& requestId)
+GenerateRuntime::AbortResult GenerateRuntime::abort(std::string const& requestId)
 {
     auto const clientId = mTable.findRequestId(requestId);
     if (!clientId)
     {
-        return false;
+        return AbortResult::kNotFound;
     }
     auto state = mTable.find(*clientId);
     if (!state)
     {
-        return false;
+        return AbortResult::kNotFound;
     }
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->engineDone || state->cancelPending)
         {
-            return false;
+            return AbortResult::kNotFound;
         }
     }
     mCounters.abortsControl.fetch_add(1);
-    sendCancel(*clientId);
-    return true;
+    return sendCancel(*clientId) ? AbortResult::kAborted : AbortResult::kFailed;
+}
+
+bool GenerateRuntime::abortRequest(std::string const& requestId)
+{
+    return abort(requestId) == AbortResult::kAborted;
+}
+
+GenerateRuntime::AbortAllResult GenerateRuntime::abortAll()
+{
+    std::vector<std::uint64_t> toCancel;
+    for (auto const& state : mTable.snapshot())
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->engineDone && !state->cancelPending)
+        {
+            toCancel.push_back(state->clientId);
+        }
+    }
+    AbortAllResult result;
+    for (auto const id : toCancel)
+    {
+        mCounters.abortsControl.fetch_add(1);
+        (sendCancel(id) ? result.aborted : result.failed) += 1;
+    }
+    return result;
+}
+
+GenerateRuntime::QueueStats GenerateRuntime::queueStats() const
+{
+    std::vector<std::shared_ptr<StreamState>> live;
+    {
+        std::lock_guard<std::mutex> lock(mLiveMutex);
+        live.reserve(mLive.size());
+        for (auto const& [ptr, state] : mLive)
+        {
+            live.push_back(state);
+        }
+    }
+    QueueStats stats;
+    for (auto const& state : live)
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        stats.queued += state->queue.size();
+        stats.maxQueued = std::max(stats.maxQueued, state->queue.size());
+        stats.writing += state->writing ? 1 : 0;
+    }
+    return stats;
 }
 
 void GenerateRuntime::beginDrain()
@@ -612,7 +674,7 @@ bool GenerateRuntime::waitDrained(SteadyClock::time_point deadline)
     return true;
 }
 
-void GenerateRuntime::sendCancel(std::uint64_t clientId)
+bool GenerateRuntime::sendCancel(std::uint64_t clientId)
 {
     bool ok = false;
     try
@@ -625,6 +687,7 @@ void GenerateRuntime::sendCancel(std::uint64_t clientId)
             LogLevel::kError, "cancel_build_failed", {{"client_id", std::to_string(clientId)}, {"error", e.what()}});
     }
     (ok ? mCounters.cancelsSent : mCounters.cancelsRefused).fetch_add(1);
+    return ok;
 }
 
 GenerateCounters const& GenerateRuntime::getCounters() const noexcept

@@ -104,6 +104,8 @@ if(OEHOST_BUILD_HOST)
   add_library(
     oehost_host STATIC
     cliOptions.cpp
+    control.cpp
+    diag.cpp
     formatter.cpp
     generateReactor.cpp
     hostLog.cpp
@@ -125,6 +127,31 @@ if(OEHOST_BUILD_HOST)
     endif()
   endforeach()
   if(OEHOST_REQUEST_SOURCES)
+    # The startup validation request set (D-04 step 4) is compiled into the
+    # host, so the launcher does not have to ship it.
+    set(OEHOST_STARTUP_REQUESTS
+        "${OEHOST_REPO_ROOT}/tests/unittest/grpc/openengine/d1_corpus/w5_startup_requests.jsonl"
+        CACHE FILEPATH "jsonl request set of the startup validation")
+    file(READ "${OEHOST_STARTUP_REQUESTS}" OEHOST_STARTUP_REQUESTS_TEXT)
+    set_property(
+      DIRECTORY
+      APPEND
+      PROPERTY CMAKE_CONFIGURE_DEPENDS "${OEHOST_STARTUP_REQUESTS}")
+    set(_oehost_startup_cpp
+        ${CMAKE_CURRENT_BINARY_DIR}/gen/oehostStartupRequests.cpp)
+    file(
+      CONFIGURE
+      OUTPUT
+      ${_oehost_startup_cpp}
+      CONTENT
+      "// Generated from @OEHOST_STARTUP_REQUESTS@ by CMake; do not edit.\n\
+namespace tensorrt_llm::oehost\n{\n\
+extern char const* const kBuiltinStartupRequests;\n\
+char const* const kBuiltinStartupRequests = R\"d1jsonl(@OEHOST_STARTUP_REQUESTS_TEXT@)d1jsonl\";\n\
+} // namespace tensorrt_llm::oehost\n"
+      @ONLY)
+    list(APPEND OEHOST_REQUEST_SOURCES startupValidation.cpp
+         ${_oehost_startup_cpp})
     add_library(oehost_request STATIC ${OEHOST_REQUEST_SOURCES})
     target_link_libraries(oehost_request PUBLIC oehost_host)
     set_target_properties(oehost_request PROPERTIES POSITION_INDEPENDENT_CODE

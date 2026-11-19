@@ -27,6 +27,7 @@
 //!   - d1-watchdog: stall detection (a message not written for stallTimeout) and the cancel grace period.
 
 #include "tensorrt_llm/openengine_host/formatter.h"
+#include "tensorrt_llm/openengine_host/requestBuilder.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
 #include "tensorrt_llm/openengine_host/streamTable.h"
 
@@ -58,13 +59,17 @@ namespace tensorrt_llm::oehost
 struct EngineRequest
 {
     grpc::Status status;
-    std::string pickle; //!< GenerationRequest pickle (no HMAC); set when status is OK.
+    std::string pickle;  //!< GenerationRequest pickle (no HMAC); set when status is OK.
+    FormatParams params; //!< SamplingParams values of that pickle (RequestBuilder's DerivedParams); the runtime sets
+                         //!< requestId.
 };
 
 //! How the runtime builds the frames it sends to rank0 (RequestBuilder in the host, fakes in tests).
 struct RequestEncoder
 {
-    std::function<EngineRequest(openengine::v1::GenerateRequest const&, std::uint64_t clientId)> build;
+    std::function<EngineRequest(
+        openengine::v1::GenerateRequest const&, std::uint64_t clientId, RequestMetadata const& metadata)>
+        build;
     std::function<std::string(std::uint64_t clientId)> buildCancel; //!< CancellingRequest pickle.
 };
 
@@ -112,8 +117,7 @@ class GenerateRuntime
 public:
     using Submit = std::function<bool(std::string pickle)>;
 
-    GenerateRuntime(RequestEncoder encoder, FormatDefaults formatDefaults, ResponseDecoder decoder, Submit submit,
-        GenerateConfig config = {});
+    GenerateRuntime(RequestEncoder encoder, ResponseDecoder decoder, Submit submit, GenerateConfig config = {});
     GenerateRuntime(GenerateRuntime const&) = delete;
     GenerateRuntime& operator=(GenerateRuntime const&) = delete;
     ~GenerateRuntime();
@@ -132,9 +136,37 @@ public:
     //! d1-ipc-recv: the lane sentinel. Every in-flight stream ends with an INTERNAL error event; later calls fail.
     void onEngineDead();
 
+    enum class AbortResult
+    {
+        kAborted,  //!< A CancellingRequest was sent.
+        kNotFound, //!< The id is not in flight (finished, never seen, or already being cancelled).
+        kFailed,   //!< The CancellingRequest could not be built or submitted.
+    };
+
     //! Control.Abort for one request id: sends a CancellingRequest, the stream stays open and ends with the engine's
-    //! cancelled event. false when the id is not in flight.
+    //! cancelled event.
+    AbortResult abort(std::string const& requestId);
+    //! abort(requestId) == kAborted.
     bool abortRequest(std::string const& requestId);
+
+    struct AbortAllResult
+    {
+        std::size_t aborted = 0;
+        std::size_t failed = 0;
+    };
+
+    //! Control.Abort(all_requests): abort() for every request in flight.
+    AbortAllResult abortAll();
+
+    //! Outbound queue depths over the streams whose RPC is not done (diagnostics).
+    struct QueueStats
+    {
+        std::size_t queued = 0;    //!< Messages formatted but not yet written, over all streams.
+        std::size_t maxQueued = 0; //!< Largest single-stream queue.
+        std::size_t writing = 0;   //!< Streams with a write in flight.
+    };
+
+    [[nodiscard]] QueueStats queueStats() const;
 
     //! Shutdown: new calls fail with UNAVAILABLE, every in-flight request gets a CancellingRequest.
     void beginDrain();
@@ -169,11 +201,11 @@ private:
     //! E-10: abort the engine request, release the request id, drop what is queued behind the message being written
     //! and queue a retryable OVERLOADED error after it. Returns whether a CancellingRequest must be sent.
     bool overloadLocked(StreamState& s, OverloadReason reason);
-    void sendCancel(std::uint64_t clientId);
+    //! true when the CancellingRequest was handed to the IPC channel.
+    bool sendCancel(std::uint64_t clientId);
     void watchdogLoop();
 
     RequestEncoder mEncoder;
-    FormatDefaults mFormatDefaults;
     ResponseDecoder mDecoder;
     Submit mSubmit;
     GenerateConfig mConfig;

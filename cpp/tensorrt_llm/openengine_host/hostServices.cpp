@@ -25,6 +25,8 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
 
+#include <mutex>
+
 #include <stdexcept>
 
 namespace tensorrt_llm::oehost
@@ -78,18 +80,22 @@ private:
 
 struct HostServices::Impl
 {
-    explicit Impl(GenerateRuntime* generate)
+    Impl(GenerateRuntime* generate, grpc::Service* controlService)
         : inference(generate)
+        , control(controlService)
     {
     }
 
     InferenceService inference;
-    oe::Control::CallbackService control; // every method answers UNIMPLEMENTED
+    oe::Control::CallbackService unimplementedControl; // every method answers UNIMPLEMENTED
+    grpc::Service* control;
     std::unique_ptr<grpc::Server> server;
+    std::mutex healthMutex; // the health service is shut down under it, so no update races the shutdown
+    bool healthShutdown = false;
 };
 
-HostServices::HostServices(GenerateRuntime* generate)
-    : mImpl(std::make_unique<Impl>(generate))
+HostServices::HostServices(GenerateRuntime* generate, grpc::Service* control)
+    : mImpl(std::make_unique<Impl>(generate, control))
 {
 }
 
@@ -109,7 +115,7 @@ int HostServices::start(std::string const& listen)
     builder.AddListeningPort(listen, grpc::InsecureServerCredentials(), &port);
     builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     builder.RegisterService(&mImpl->inference);
-    builder.RegisterService(&mImpl->control);
+    builder.RegisterService(mImpl->control != nullptr ? mImpl->control : &mImpl->unimplementedControl);
     mImpl->server = builder.BuildAndStart();
     if (!mImpl->server || port == 0)
     {
@@ -125,7 +131,8 @@ int HostServices::start(std::string const& listen)
 
 void HostServices::setServing(bool serving)
 {
-    if (!mImpl->server)
+    std::lock_guard<std::mutex> lock(mImpl->healthMutex);
+    if (mImpl->healthShutdown || !mImpl->server)
     {
         return;
     }
@@ -134,13 +141,36 @@ void HostServices::setServing(bool serving)
     health->SetServingStatus("inference", serving);
 }
 
+void HostServices::setLiveness(bool serving)
+{
+    std::lock_guard<std::mutex> lock(mImpl->healthMutex);
+    if (mImpl->healthShutdown || !mImpl->server)
+    {
+        return;
+    }
+    mImpl->server->GetHealthCheckService()->SetServingStatus("liveness", serving);
+}
+
+std::shared_ptr<grpc::Channel> HostServices::inProcessChannel()
+{
+    if (!mImpl->server)
+    {
+        return nullptr;
+    }
+    return mImpl->server->InProcessChannel(grpc::ChannelArguments());
+}
+
 void HostServices::shutdown(std::chrono::milliseconds grace)
 {
     if (!mImpl->server)
     {
         return;
     }
-    mImpl->server->GetHealthCheckService()->Shutdown();
+    {
+        std::lock_guard<std::mutex> lock(mImpl->healthMutex);
+        mImpl->healthShutdown = true;
+        mImpl->server->GetHealthCheckService()->Shutdown();
+    }
     mImpl->server->Shutdown(std::chrono::system_clock::now() + grace);
     mImpl->server->Wait();
     mImpl->server.reset();

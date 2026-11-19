@@ -16,22 +16,27 @@
  */
 
 //! trtllm-openengine-host: attaches to rank0 as multi-frontend frontend TLLM_EXECUTOR_FRONTEND_ID and serves
-//! OpenEngine over gRPC. Startup: attach info -> libtensorrt_llm Result codec check -> template bundle -> ZeroMQ
-//! sockets -> external port -> Health SERVING -> 'R' on TLLM_FRONTEND_READY_FD. Any failure before READY exits
-//! non-zero with the reason on stderr; the launcher then fails the whole group. Shutdown (SIGTERM, or the engine's
-//! lane sentinel): Health NOT_SERVING, cancel every in-flight request and wait for its terminal event, stop the
-//! server, close the sockets.
+//! OpenEngine over gRPC. Startup: attach info -> injection config -> libtensorrt_llm Result codec check -> template
+//! bundle -> ZeroMQ sockets -> request validation against the launcher -> external port -> launcher supervision ->
+//! self-report -> Health SERVING -> 'R' on TLLM_FRONTEND_READY_FD. Any failure before READY exits non-zero with the
+//! reason on stderr; the launcher then fails the whole group. Shutdown (SIGTERM, the engine's lane sentinel, or the
+//! launcher gone): Health NOT_SERVING, cancel every in-flight request and wait for its terminal event, stop the
+//! server, close the sockets. The host never sends the engine shutdown sentinel.
 
 #include "tensorrt_llm/openengine_host/attach.h"
 #include "tensorrt_llm/openengine_host/cliOptions.h"
+#include "tensorrt_llm/openengine_host/control.h"
+#include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/formatter.h"
 #include "tensorrt_llm/openengine_host/generateReactor.h"
+#include "tensorrt_llm/openengine_host/hmacFrame.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
 #include "tensorrt_llm/openengine_host/ipcChannel.h"
 #include "tensorrt_llm/openengine_host/requestBuilder.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
 #include "tensorrt_llm/openengine_host/resultCodec.h"
+#include "tensorrt_llm/openengine_host/startupValidation.h"
 
 #include "openengine/v1/generation.pb.h"
 
@@ -44,7 +49,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <pthread.h>
 #include <sstream>
@@ -68,11 +72,12 @@ namespace
 constexpr int kExitUsage = 2;
 constexpr int kExitAttach = 3;
 constexpr int kExitStartup = 4;
+constexpr int kExitLauncherGone = 5;
 constexpr std::chrono::milliseconds kDrainGrace{3000};
 constexpr std::chrono::milliseconds kIpcFlushGrace{500};
 constexpr std::chrono::milliseconds kServerGrace{1000};
-constexpr std::chrono::seconds kCtlPeriod{1};
 constexpr char const* kFieldsFile = "fields.json";
+constexpr std::size_t kMaxFailuresLogged = 5;
 
 void requestShutdown()
 {
@@ -104,6 +109,30 @@ oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
     return c;
 }
 
+//! The request set of the startup validation: TLLM_D1_STARTUP_REQUESTS (a jsonl path, tests) or the built-in one.
+std::string startupRequests()
+{
+    if (char const* v = std::getenv("TLLM_D1_STARTUP_REQUESTS"); v != nullptr && *v != '\0')
+    {
+        logEvent(LogLevel::kWarning, "startup_requests_override", {{"path", v}});
+        return readFile(v);
+    }
+    return oeh::builtinStartupRequests();
+}
+
+oeh::FormatParams formatParams(oeh::DerivedParams const& d)
+{
+    oeh::FormatParams p;
+    p.promptTokens = d.promptTokens;
+    if (d.endId >= 0)
+    {
+        p.endId = d.endId;
+    }
+    p.stopTokenIds = d.stopTokenIds;
+    p.includeStopInOutput = d.includeStopStrInOutput;
+    return p;
+}
+
 void logCounters(oeh::IpcCounters const& c, oeh::GenerateCounters const& g)
 {
     auto n = [](std::atomic<std::uint64_t> const& a) { return std::to_string(a.load()); };
@@ -117,24 +146,39 @@ void logCounters(oeh::IpcCounters const& c, oeh::GenerateCounters const& g)
             {"engine_errors", n(g.engineErrors)}, {"stalls", n(g.stalls)},
             {"aborts_client_cancel", n(g.abortsClientCancel)}, {"aborts_queue_full", n(g.abortsQueueFull)},
             {"aborts_engine_dead", n(g.abortsEngineDead)}, {"aborts_shutdown", n(g.abortsShutdown)},
-            {"cancels_sent", n(g.cancelsSent)}, {"cancel_timeouts", n(g.cancelTimeouts)},
-            {"late_responses", n(g.lateResponses)}, {"unroutable", n(g.unroutable)},
-            {"decode_errors", n(g.decodeErrors)}, {"max_queue_depth", n(g.maxQueueDepth)}});
+            {"aborts_control", n(g.abortsControl)}, {"cancels_sent", n(g.cancelsSent)},
+            {"cancel_timeouts", n(g.cancelTimeouts)}, {"late_responses", n(g.lateResponses)},
+            {"unroutable", n(g.unroutable)}, {"decode_errors", n(g.decodeErrors)},
+            {"max_queue_depth", n(g.maxQueueDepth)}});
 }
 
-void writeMeta(oeh::CliOptions const& o, oeh::AttachConfig const& a, int port)
+nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, int port,
+    oeh::ControlPlane const& control, oeh::InjectConfig const& inject, std::string const& templateModel)
 {
     nlohmann::json threads = nlohmann::json::array();
     for (auto const& [name, tid] : oeh::threadRegistry())
     {
         threads.push_back({{"name", name}, {"tid", tid}});
     }
-    nlohmann::json const meta = {{"binary", "trtllm-openengine-host"}, {"git_sha", OEHOST_GIT_SHA},
-        {"sanitize", OEHOST_SANITIZE_INFO}, {"pid", ::getpid()}, {"frontend_id", a.frontendId}, {"listen", o.listen},
-        {"port", port}, {"grpc_threads", o.grpcThreads}, {"max_inflight", o.maxInflight},
-        {"coalesce_on_backlog", o.coalesceOnBacklog}, {"threads", threads}};
-    std::filesystem::create_directories(o.diagOut);
-    std::ofstream(std::filesystem::path(o.diagOut) / "meta.json") << meta.dump(1) << "\n";
+    nlohmann::json injectJson = nlohmann::json::object();
+    for (std::size_t i = 0; i < oeh::kInjectSiteCount; ++i)
+    {
+        if (inject.busyNs[i] != 0)
+        {
+            injectJson[oeh::injectSiteName(static_cast<oeh::InjectSite>(i))]
+                = {{"mode", "busy"}, {"ns", inject.busyNs[i]}};
+        }
+    }
+    auto build = oeh::buildInfo();
+    build["git_sha"] = OEHOST_GIT_SHA;
+    build["sanitize"] = OEHOST_SANITIZE_INFO;
+    return {{"schema", "d1-meta/1"}, {"binary", "trtllm-openengine-host"}, {"build", build},
+        {"git_sha", OEHOST_GIT_SHA}, {"sanitize", OEHOST_SANITIZE_INFO}, {"pid", ::getpid()}, {"ppid", ::getppid()},
+        {"frontend_id", a.frontendId}, {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint},
+        {"template", o.templatePath}, {"template_model", templateModel}, {"grpc_threads", o.grpcThreads},
+        {"max_inflight", o.maxInflight}, {"coalesce_on_backlog", o.coalesceOnBacklog}, {"inject", injectJson},
+        {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"},
+        {"threads", threads}};
 }
 
 } // namespace
@@ -192,18 +236,25 @@ int main(int argc, char** argv)
             {"max_inflight", std::to_string(opts.maxInflight)},
             {"coalesce_on_backlog", opts.coalesceOnBacklog ? "true" : "false"}, {"diag_out", opts.diagOut}});
 
-    std::atomic<bool> stopCtl{false};
-    std::thread ctl;
+    std::atomic<bool> launcherGone{false};
     int exitCode = 0;
     try
     {
+        // Before any thread that reaches an injection point starts.
+        auto const inject = oeh::configureInjectionFromEnvironment();
+        if (inject.any())
+        {
+            logEvent(LogLevel::kWarning, "inject_enabled",
+                {{"hs_ns", std::to_string(inject.busyNs[0])}, {"hd_ns", std::to_string(inject.busyNs[1])},
+                    {"hr_ns", std::to_string(inject.busyNs[2])}});
+        }
         auto const codecBytes = oeh::probeResultCodec();
         logEvent(LogLevel::kInfo, "result_codec_ok", {{"serialized_bytes", std::to_string(codecBytes)}});
 
         // Template bundle (written by the launcher): request template, response class allowlist, model constants.
         std::shared_ptr<oeh::RequestBuilder const> builder;
         oeh::ResponseAllowlist allowlist = oeh::ResponseAllowlist::defaults();
-        oeh::FormatDefaults formatDefaults;
+        std::string templateModel;
         if (!opts.templatePath.empty())
         {
             if (!std::filesystem::is_directory(opts.templatePath))
@@ -213,9 +264,14 @@ int main(int argc, char** argv)
             builder = oeh::RequestBuilder::load(opts.templatePath);
             auto const fields = readFile(std::filesystem::path(opts.templatePath) / kFieldsFile);
             allowlist = oeh::ResponseAllowlist::fromTemplateFields(fields);
-            formatDefaults = oeh::FormatDefaults::fromTemplateFields(fields);
+            auto const parsed = nlohmann::json::parse(fields);
+            if (parsed.contains("template_request") && parsed["template_request"].contains("model"))
+            {
+                templateModel = parsed["template_request"]["model"].get<std::string>();
+            }
             logEvent(LogLevel::kInfo, "template_loaded",
-                {{"path", opts.templatePath}, {"response_classes", std::to_string(allowlist.size())}});
+                {{"path", opts.templatePath}, {"response_classes", std::to_string(allowlist.size())},
+                    {"model", templateModel}});
         }
         else
         {
@@ -226,10 +282,15 @@ int main(int argc, char** argv)
         oeh::RequestEncoder encoder;
         if (builder)
         {
-            encoder.build = [builder](openengine::v1::GenerateRequest const& request, std::uint64_t clientId)
+            encoder.build = [builder](openengine::v1::GenerateRequest const& request, std::uint64_t clientId,
+                                oeh::RequestMetadata const& metadata)
             {
-                auto built = builder->build(request, clientId);
-                return oeh::EngineRequest{std::move(built.status), std::move(built.frame)};
+                auto built = builder->build(request, clientId, metadata);
+                if (!built.status.ok())
+                {
+                    return oeh::EngineRequest{std::move(built.status), {}, {}};
+                }
+                return oeh::EngineRequest{std::move(built.status), std::move(built.frame), formatParams(built.derived)};
             };
             encoder.buildCancel = [builder](std::uint64_t clientId)
             {
@@ -242,50 +303,95 @@ int main(int argc, char** argv)
             };
         }
         oeh::GenerateRuntime runtime(
-            std::move(encoder), formatDefaults, oeh::ResponseDecoder(std::move(allowlist)),
+            std::move(encoder), oeh::ResponseDecoder(std::move(allowlist)),
             [&ipcForSubmit](std::string pickle)
             { return ipcForSubmit != nullptr && ipcForSubmit->submit(std::move(pickle)); },
             generateConfig(opts));
-        oeh::HostServices services(builder ? &runtime : nullptr);
-        oeh::IpcChannel ipc(
-            attach, [&runtime](tensorrt_llm::oehost::pkl::Document&& batch) { runtime.onBatch(std::move(batch)); },
-            [&services, &runtime]
+        oeh::GenerateRuntime* const generate = builder ? &runtime : nullptr;
+
+        oeh::ControlConfig controlConfig;
+        controlConfig.launcherEndpoint = opts.launcherEndpoint;
+        controlConfig.probeModel = templateModel;
+        controlConfig.parentPid = parent;
+        oeh::ControlPlane control(controlConfig, generate,
+            [&launcherGone](std::string const&)
             {
-                services.setServing(false);
+                launcherGone.store(true);
+                requestShutdown(); // D-05: NOT_SERVING is already published; the drain cancels what is in flight
+            });
+        oeh::IpcChannel ipc(
+            attach, [&runtime](oeh::pkl::Document&& batch) { runtime.onBatch(std::move(batch)); },
+            [&runtime, &control]
+            {
                 runtime.onEngineDead();
+                control.onEngineDead();
                 requestShutdown();
             });
+        oeh::HostServices services(generate, control.service());
+        control.bind(&services);
+
+        // Stops the probe and forwarded calls before the server goes, on every exit path.
+        struct ControlStop
+        {
+            oeh::ControlPlane& plane;
+
+            ~ControlStop()
+            {
+                plane.shutdown();
+            }
+        } controlStop{control};
+
         ipcForSubmit = &ipc;
         ipc.start();
         logEvent(
             LogLevel::kInfo, "ipc_attached", {{"request_addr", attach.requestAddr}, {"lane", attach.resultAddr()}});
         runtime.start();
+
+        // D-04 step 4: the launcher must find this host's frames equal to the Python host's before READY.
+        if (builder && !opts.launcherEndpoint.empty())
+        {
+            auto const tv = std::chrono::steady_clock::now();
+            auto const result = oeh::validateWithLauncher(
+                *builder, oeh::HmacFrame(attach.hmacKey), opts.launcherEndpoint, startupRequests());
+            auto const ms
+                = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tv);
+            logEvent(result.ok() ? LogLevel::kInfo : LogLevel::kError, "startup_validation",
+                {{"total", std::to_string(result.total)}, {"equal", std::to_string(result.equal)},
+                    {"both_rejected", std::to_string(result.bothRejected)},
+                    {"failed", std::to_string(result.failures.size())}, {"ms", std::to_string(ms.count())}});
+            if (!result.ok())
+            {
+                std::string reasons;
+                for (std::size_t i = 0; i < result.failures.size() && i < kMaxFailuresLogged; ++i)
+                {
+                    logEvent(LogLevel::kError, "startup_validation_failure", {{"detail", result.failures[i]}});
+                    reasons += (i == 0 ? "" : " | ") + result.failures[i];
+                }
+                throw std::runtime_error("startup validation against the launcher failed for "
+                    + std::to_string(result.failures.size()) + " of " + std::to_string(result.total)
+                    + " requests: " + (reasons.empty() ? "no request was validated" : reasons));
+            }
+        }
+        else
+        {
+            logEvent(LogLevel::kWarning, "startup_validation_skipped",
+                {{"reason", builder ? "no --launcher-endpoint" : "no --template"}});
+        }
+
         int const port = services.start(opts.listen);
         logEvent(LogLevel::kInfo, "listening", {{"listen", opts.listen}, {"port", std::to_string(port)}});
+        control.start(); // d1-ctl; the first launcher check has completed when this returns
 
-        std::promise<void> ctlNamed;
-        ctl = std::thread(
-            [&stopCtl, &ctlNamed, parent]
-            {
-                oeh::setCurrentThreadName("d1-ctl");
-                ctlNamed.set_value();
-                while (!stopCtl.load())
-                {
-                    std::this_thread::sleep_for(kCtlPeriod);
-                    if (::getppid() != parent)
-                    {
-                        logEvent(LogLevel::kError, "launcher_gone", {{"ppid", std::to_string(::getppid())}});
-                        requestShutdown();
-                        return;
-                    }
-                }
-            });
-        ctlNamed.get_future().wait(); // meta.json lists every host thread
+        std::unique_ptr<oeh::DiagWriter> diag;
         if (!opts.diagOut.empty())
         {
-            writeMeta(opts, attach, port);
+            auto& ipcCounters = ipc.getCounters();
+            diag = std::make_unique<oeh::DiagWriter>(opts.diagOut,
+                [generate, &ipcCounters, &control] { return oeh::sampleHost(generate, &ipcCounters, &control); });
+            diag->start(); // names d1-diag before meta.json lists the threads
+            diag->writeMeta(metaJson(opts, attach, port, control, inject, templateModel));
         }
-        services.setServing(true);
+        control.setReady(true);
         if (!oeh::signalReady(readyFd))
         {
             throw std::runtime_error("cannot write READY to TLLM_FRONTEND_READY_FD");
@@ -300,10 +406,11 @@ int main(int argc, char** argv)
             timespec const timeout{1, 0};
             sig = sigtimedwait(&signals, nullptr, &timeout);
         }
-        logEvent(LogLevel::kInfo, "shutdown_begin", {{"signal", std::to_string(sig)}});
+        logEvent(LogLevel::kInfo, "shutdown_begin",
+            {{"signal", std::to_string(sig)}, {"launcher_gone", launcherGone.load() ? "true" : "false"}});
         // D-06: stop taking streams, cancel what is in flight and let the terminal events reach the clients while
         // the lane is still open, then stop the server (remaining calls are cancelled) and close the sockets.
-        services.setServing(false);
+        control.setDraining();
         runtime.beginDrain();
         bool const drained = runtime.waitDrained(oeh::SteadyClock::now() + kDrainGrace);
         auto const& c = ipc.getCounters();
@@ -312,22 +419,23 @@ int main(int argc, char** argv)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
+        control.shutdown();
         services.shutdown(kServerGrace);
         runtime.stop();
         ipc.stop();
+        if (diag)
+        {
+            diag->stop();
+        }
         logEvent(LogLevel::kInfo, "drain_end",
             {{"drained", drained ? "true" : "false"}, {"left_in_flight", std::to_string(runtime.getTable().size())}});
         logCounters(c, runtime.getCounters());
+        exitCode = launcherGone.load() ? kExitLauncherGone : 0;
     }
     catch (std::exception const& e)
     {
         logEvent(LogLevel::kError, "startup_failed", {{"error", e.what()}});
         exitCode = kExitStartup;
-    }
-    stopCtl.store(true);
-    if (ctl.joinable())
-    {
-        ctl.join();
     }
     logEvent(LogLevel::kInfo, "exit", {{"code", std::to_string(exitCode)}});
     return exitCode;

@@ -17,9 +17,12 @@
 
 The fake rank0 binds the request socket and pushes HMAC-signed frames into the host's result
 lane, exactly as the multi-frontend classic executor does (tensorrt_llm/executor/ipc.py). Checks:
-READY on the inherited pipe, grpc.health.v1 statuses, Generate / Control answering UNIMPLEMENTED,
-bad frames counted, the [None] lane sentinel stopping the host, SIGTERM, the parent dying, and
+READY on the inherited pipe, grpc.health.v1 statuses, Generate answering UNIMPLEMENTED without a
+template, Control without a launcher (forwarded calls UNAVAILABLE, LoRA UNIMPLEMENTED), bad frames
+counted, the [None] lane sentinel stopping the host, SIGTERM, the parent dying, and
 startup failures (bad attach info, port in use, missing template) exiting non-zero without READY.
+host_smoke_control.py adds the control-plane checks against a fake launcher (and, with --template,
+the startup validation, Control.Abort and the SIGTERM drain with streams in flight).
 Needs grpcio, grpcio-health-checking and pyzmq (all in the image); does not import tensorrt_llm.
 """
 
@@ -165,6 +168,13 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--ready-timeout", type=float, default=120.0)
+    ap.add_argument("--template", type=Path, default=None, help="W5 template bundle directory")
+    ap.add_argument(
+        "--startup-requests",
+        type=Path,
+        default=Path(__file__).resolve().parent / "w5_startup_requests.jsonl",
+        help="the startup corpus compiled into the binary (only its line count is used)",
+    )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     checks = []
@@ -212,14 +222,16 @@ def main():
             code = call_code(port, "/openengine.v1.Inference/Generate", True)
             check("generate_unimplemented", code == "UNIMPLEMENTED", code)
             code = call_code(port, "/openengine.v1.Control/GetServerInfo", False)
-            check("control_unimplemented", code == "UNIMPLEMENTED", code)
+            check("control_forward_without_launcher", code == "UNAVAILABLE", code)
+            code = call_code(port, "/openengine.v1.Control/LoadLora", False)
+            check("control_lora_unimplemented", code == "UNIMPLEMENTED", code)
         meta = args.out / "diag" / "meta.json"
         names = (
             [t["name"] for t in json.loads(meta.read_text())["threads"]] if meta.exists() else []
         )
         check(
             "meta_thread_names",
-            {"d1-main", "d1-ipc-send", "d1-ipc-recv", "d1-ctl"} <= set(names),
+            {"d1-main", "d1-ipc-send", "d1-ipc-recv", "d1-ctl", "d1-diag"} <= set(names),
             names,
         )
         rank0.send(None, key=os.urandom(32), raw=pickle.dumps([1]))
@@ -329,6 +341,11 @@ def main():
             check(name, rc == want and got == b"", f"rc={rc} want={want} ready={got!r}")
         busy.close()
         rank0.close()
+
+    # 5) Control plane against a fake launcher (host_smoke_control.py).
+    import host_smoke_control
+
+    host_smoke_control.run(args, check, sys.modules[__name__])
 
     failed = [c for c in checks if not c["ok"]]
     (args.out / "host_smoke.json").write_text(

@@ -232,30 +232,49 @@ endif() # OEHOST_BUILD_HOST
 # grpc.health.v1.
 function(oehost_generate_protos target)
   set(_root ${OEHOST_REPO_ROOT}/tensorrt_llm/grpc/openengine/proto)
+  # The launcher's private service (trtllm.private.v1.CppHostSupport) imports
+  # openengine/v1 from _root. Messages only: grpc_cpp_plugin does not escape the
+  # C++ keyword in the package (namespace trtllm::private), so the host calls it
+  # through a generic unary call (startupValidation.cpp).
+  set(_private_root
+      ${OEHOST_REPO_ROOT}/tensorrt_llm/grpc/openengine/private_proto)
   file(GLOB _protos CONFIGURE_DEPENDS ${_root}/openengine/v1/*.proto)
+  file(GLOB _private_protos CONFIGURE_DEPENDS
+       ${_private_root}/trtllm/private/v1/*.proto)
   set(_gen ${CMAKE_CURRENT_BINARY_DIR}/gen-proto)
   file(MAKE_DIRECTORY ${_gen})
   set(_srcs)
-  foreach(_p ${_protos} ${OEHOST_HEALTH_PROTO_DIR}/grpc/health/v1/health.proto)
+  foreach(_p ${_protos} ${_private_protos}
+             ${OEHOST_HEALTH_PROTO_DIR}/grpc/health/v1/health.proto)
     if(_p MATCHES "^${_root}/")
       set(_base ${_root})
+    elseif(_p MATCHES "^${_private_root}/")
+      set(_base ${_private_root})
     else()
       set(_base ${OEHOST_HEALTH_PROTO_DIR})
     endif()
     file(RELATIVE_PATH _rel ${_base} ${_p})
     string(REGEX REPLACE "\\.proto$" "" _stem ${_rel})
-    set(_outs ${_gen}/${_stem}.pb.cc ${_gen}/${_stem}.pb.h
-              ${_gen}/${_stem}.grpc.pb.cc ${_gen}/${_stem}.grpc.pb.h)
+    set(_outs ${_gen}/${_stem}.pb.cc ${_gen}/${_stem}.pb.h)
+    set(_grpc_args
+        --grpc_out=${_gen}
+        --plugin=protoc-gen-grpc=$<TARGET_FILE:${OEHOST_GRPC_PLUGIN}>)
+    if(_base STREQUAL _private_root)
+      set(_grpc_args)
+    else()
+      list(APPEND _outs ${_gen}/${_stem}.grpc.pb.cc ${_gen}/${_stem}.grpc.pb.h)
+    endif()
     add_custom_command(
       OUTPUT ${_outs}
       COMMAND
-        $<TARGET_FILE:${OEHOST_PROTOC}> -I${_root} -I${OEHOST_HEALTH_PROTO_DIR}
-        -I${OEHOST_PROTOBUF_WKT_DIR} --cpp_out=${_gen} --grpc_out=${_gen}
-        --plugin=protoc-gen-grpc=$<TARGET_FILE:${OEHOST_GRPC_PLUGIN}> ${_rel}
+        $<TARGET_FILE:${OEHOST_PROTOC}> -I${_root} -I${_private_root}
+        -I${OEHOST_HEALTH_PROTO_DIR} -I${OEHOST_PROTOBUF_WKT_DIR}
+        --cpp_out=${_gen} ${_grpc_args} ${_rel}
       WORKING_DIRECTORY ${_base}
       DEPENDS ${_p} ${OEHOST_PROTOC} ${OEHOST_GRPC_PLUGIN}
       COMMENT "protoc ${_rel}")
-    list(APPEND _srcs ${_gen}/${_stem}.pb.cc ${_gen}/${_stem}.grpc.pb.cc)
+    list(FILTER _outs INCLUDE REGEX "\\.cc$")
+    list(APPEND _srcs ${_outs})
   endforeach()
   add_library(${target} STATIC ${_srcs})
   target_include_directories(${target} SYSTEM PUBLIC ${_gen})
