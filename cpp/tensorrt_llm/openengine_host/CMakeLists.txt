@@ -198,3 +198,11 @@ if(OEHOST_STANDALONE AND OEHOST_BUILD_TESTS)
   add_subdirectory(${OEHOST_REPO_ROOT}/cpp/tests/unit_tests/openengine_host
                    ${CMAKE_BINARY_DIR}/tests)
 endif()
+
+# S-ZR replay stub of the E16 performance experiment (test tool, tools/szr/).
+# Default OFF: the regular host build and its tests are unchanged.
+option(OEHOST_BUILD_SZR
+       "Build the S-ZR replay stub of the E16 experiment (test tool)" OFF)
+if(OEHOST_BUILD_SZR AND OEHOST_BUILD_HOST)
+  add_subdirectory(tools/szr)
+endif()
