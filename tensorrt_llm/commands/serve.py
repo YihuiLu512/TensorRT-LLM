@@ -1404,6 +1404,18 @@ def launch_visual_gen_server(
     "Expose per-rank KV occupancy for OpenEngine routing, independently of KV events.",
     status="prototype")
 @stability_option(
+    "--openengine-host-impl",
+    type=click.Choice(["python", "cpp"]),
+    default="python",
+    hidden=True,
+    help=
+    "With --grpc --grpc-protocol openengine: the process that serves --port. "
+    "'cpp' runs the C++ host (TLLM_OPENENGINE_CPP_HOST_BIN, or "
+    "trtllm-openengine-host on PATH) as a second frontend on --port and keeps "
+    "this process on a private loopback port; it requires "
+    "num_serve_frontends=2.",
+    status="prototype")
+@stability_option(
     "--served_model_name",
     type=str,
     default=None,
@@ -1504,6 +1516,7 @@ def serve(
     grpc: bool,
     grpc_protocol: str,
     openengine_enable_load_metrics: bool,
+    openengine_host_impl: str,
     openengine_metrics_port: Optional[int],
     openengine_metrics_host: Optional[str],
     enable_visual_gen: bool,
@@ -1602,6 +1615,10 @@ def serve(
         raise click.UsageError(
             "--openengine-metrics-host requires --grpc --grpc-protocol openengine"
         )
+    if openengine_host_impl != "python" and (not grpc
+                                             or grpc_protocol != "openengine"):
+        raise click.UsageError(
+            "--openengine-host-impl requires --grpc --grpc-protocol openengine")
     # 0 asks the system for an ephemeral port; only a fixed port can clash with --port.
     if openengine_metrics_port and openengine_metrics_port == port:
         raise click.UsageError(
@@ -1761,6 +1778,16 @@ def serve(
             grpc=grpc,
             report_addr=report_addr,
             enable_sleep_mode=enable_sleep_mode)
+        if openengine_host_impl != "python":
+            from tensorrt_llm.grpc.openengine.cpp_host import \
+                resolve_cpp_host_num_frontends
+            try:
+                resolve_cpp_host_num_frontends(
+                    llm_args,
+                    requested=("num_serve_frontends" in explicit_cli_keys
+                               or "num_serve_frontends" in llm_args_extra_dict))
+            except ValueError as error:
+                raise click.UsageError(str(error)) from error
 
         _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
         # Preserve requested settings for failures before entering the LLM constructor.
@@ -1892,7 +1919,8 @@ def serve(
                         metrics_host=openengine_metrics_host,
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
-                        subagent_affinity_auth_key=internal_disagg_auth_key)
+                        subagent_affinity_auth_key=internal_disagg_auth_key,
+                        host_impl=openengine_host_impl)
         elif openengine_endpoint is not None:
             try:
                 # Imported for its gRPC client dependencies, so a missing

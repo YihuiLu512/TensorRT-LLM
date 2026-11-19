@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Launcher-private service for the C++ OpenEngine host (trtllm-openengine-host).
+//
+// Not part of the OpenEngine schema: `trtllm-serve --grpc --grpc-protocol openengine
+// --openengine-host-impl cpp` registers it only on the launcher's loopback port, and only the
+// C++ host and tests call it. Compile with `-I tensorrt_llm/grpc/openengine/proto` so the
+// OpenEngine import resolves. The Python bindings in `_private_generated/` are generated with
+// the generator pins of requirements-build-openengine.txt:
+//
+//   python -m grpc_tools.protoc -I tensorrt_llm/grpc/openengine/private_proto \
+//     -I tensorrt_llm/grpc/openengine/proto --python_out=<out> --pyi_out=<out> \
+//     --grpc_python_out=<out> trtllm/private/v1/cpp_host_support.proto
+//
+// then rewrite `from openengine.v1 import` to the `_generated` package and
+// `from trtllm.private.v1 import` to `.`.
+
+syntax = "proto3";
+
+package trtllm.private.v1;
+
+import "openengine/v1/generation.proto";
+
+service CppHostSupport {
+  // Compares a request frame built by the C++ host with the GenerationRequest
+  // that the Python host builds for the same GenerateRequest and metadata.
+  rpc ValidateRequestBytes(ValidateRequestBytesRequest) returns (ValidateRequestBytesResponse);
+  // Returns the request template bundle the launcher wrote at startup.
+  rpc GetTemplate(GetTemplateRequest) returns (GetTemplateResponse);
+}
+
+message MetadataEntry {
+  string key = 1;
+  string value = 2;
+}
+
+message ValidateRequestBytesRequest {
+  // The request as the C++ host received it.
+  openengine.v1.GenerateRequest request = 1;
+  // The IPC frame the C++ host would send to rank 0: the pickle payload
+  // followed by the 32-byte HMAC-SHA256 of the payload under the executor's
+  // request HMAC key (TLLM_EXECUTOR_ATTACH_INFO hmac_key). May be empty when
+  // the C++ host itself rejected the request; the verdict is then the Python
+  // host's own decision.
+  bytes frame = 2;
+  // gRPC metadata received with the request, in arrival order.
+  repeated MetadataEntry metadata = 3;
+}
+
+message FieldDifference {
+  // Dotted path into the request state, e.g. "sampling_params.top_k" or
+  // "_prompt_token_ids[1]".
+  string path = 1;
+  // repr() of the Python host's value.
+  string expected = 2;
+  // repr() of the value decoded from the frame.
+  string actual = 3;
+}
+
+message ValidateRequestBytesResponse {
+  enum Verdict {
+    VERDICT_UNSPECIFIED = 0;
+    // Every field outside the exemption table is equal.
+    VERDICT_EQUAL = 1;
+    // `differences` lists every mismatching field.
+    VERDICT_DIFFERENT = 2;
+    // The frame failed HMAC verification, named a class outside the
+    // allowlist, or could not be decoded; `detail` says which.
+    VERDICT_BAD_FRAME = 3;
+    // The Python host rejects this request before submission;
+    // `reference_status_code` and `reference_status_message` carry its status.
+    VERDICT_REFERENCE_REJECTED = 4;
+    // The Python host accepts this request but `frame` is empty.
+    VERDICT_MISSING_FRAME = 5;
+  }
+  Verdict verdict = 1;
+  repeated FieldDifference differences = 2;
+  // Paths not compared, by definition different between the two hosts.
+  repeated string exempted_paths = 3;
+  string detail = 4;
+  // grpc.StatusCode numeric value of the Python host's rejection.
+  int32 reference_status_code = 5;
+  string reference_status_message = 6;
+}
+
+message GetTemplateRequest {}
+
+message GetTemplateResponse {
+  // Absolute path of the bundle directory (mode 0700).
+  string directory = 1;
+  // Contents of request_template.pkl.
+  bytes request_template = 2;
+  // Contents of fields.json.
+  string fields_json = 3;
+  // Contents of response_sample.pkl.
+  bytes response_sample = 4;
+}

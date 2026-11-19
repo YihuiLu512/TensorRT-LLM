@@ -194,6 +194,10 @@ class OpenEngineServer:
         if port == 0:
             self.port = bound_port
 
+    def add_service(self, register: Callable[[grpc.aio.Server], None]) -> None:
+        """Register another servicer on this server's port. Call before start()."""
+        register(self._server)
+
     async def start(self) -> None:
         """Start accepting OpenEngine requests."""
         if events_config(self._llm) is not None:
@@ -338,6 +342,7 @@ def launch_server(
     subagent_affinity_auth_key: str | None = None,
     metrics_host: str | None = None,
     metrics_port: int = 8001,
+    host_impl: str = "python",
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -352,6 +357,9 @@ def launch_server(
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus;
             0 binds an ephemeral port.
+        host_impl: "python" serves `host`:`port` from this process. "cpp" starts the C++
+            OpenEngine host as frontend 1 on `host`:`port` and serves this process only on a
+            loopback port (see cpp_host.py).
     """
     _warn_if_python_protobuf()
 
@@ -379,6 +387,19 @@ def launch_server(
         mode = _init_multi_frontend_mode(llm_args, enabled=True)
         if mode.num_frontends > 1 and port == 0:
             raise click.UsageError("Multiple OpenEngine frontends require a fixed --port")
+        cpp_host_binary = None
+        if host_impl != "python":
+            from .cpp_host import HOST_IMPL_CPP, check_cpp_host_llm_args, resolve_cpp_host_binary
+
+            if host_impl != HOST_IMPL_CPP:
+                raise click.BadParameter(f"unknown host implementation {host_impl!r}")
+            if mode.is_attached_frontend:
+                raise click.UsageError("--openengine-host-impl cpp has no Python attached frontend")
+            try:
+                check_cpp_host_llm_args(llm_args, perf_metrics_enabled=metrics_enabled)
+                cpp_host_binary = resolve_cpp_host_binary()
+            except (ValueError, FileNotFoundError) as error:
+                raise click.UsageError(str(error)) from error
         if mode.is_launcher:
             family = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][0]
             try:
@@ -388,7 +409,7 @@ def launch_server(
                 raise RuntimeError(f"Failed to bind {host}:{port}: {error}") from error
         stop_event = asyncio.Event()
         startup_cancelled = threading.Event()
-        server = llm = coordinator = frontend = monitor = None
+        server = llm = coordinator = frontend = monitor = cpp_support = None
         directory = None
         metrics_directory = metrics = None
         children = []
@@ -493,7 +514,7 @@ def launch_server(
                     owner=not mode.is_attached_frontend,
                 )
             instance_id = llm_args["_openengine_discovery"]["engine_id"]
-            if mode.is_launcher:
+            if mode.is_launcher and cpp_host_binary is None:
                 directory = tempfile.TemporaryDirectory(prefix="tllm-openengine-")
                 longest_name = max("coordinator", f"frontend-{mode.num_frontends - 1}", key=len)
                 socket_path = os.path.join(directory.name, longest_name)
@@ -520,7 +541,43 @@ def launch_server(
             # coordinator failure cannot leave startup waiting on a ready pipe.
             monitor = asyncio.create_task(supervise())
             monitor.add_done_callback(monitor_done)
-            if mode.is_launcher:
+            if cpp_host_binary is not None:
+                from .cpp_host import PRIVATE_HOST, CppHostSupport, cpp_host_command
+
+                # The C++ host reads the template bundle and validates against this
+                # process's loopback port before it signals READY, so both come first.
+                cpp_support = CppHostSupport.for_llm(llm, model)
+                template_dir = await cpp_support.write_bundle()
+                server = OpenEngineServer(
+                    host=PRIVATE_HOST,
+                    port=0,
+                    llm=llm,
+                    model=model,
+                    instance_id=instance_id,
+                    subagent_affinity_auth_key=subagent_affinity_auth_key,
+                    metrics=metrics,
+                )
+                server.add_service(cpp_support.add_to_server)
+                _disable_gc_if_requested()
+                await server.start()
+                serving = True
+                try:
+                    children = await asyncio.to_thread(
+                        _spawn_attached_frontends,
+                        llm,
+                        mode.num_frontends,
+                        cancelled=startup_cancelled,
+                        report_failure=report_failure,
+                        command=cpp_host_command(
+                            cpp_host_binary,
+                            listen=(host, port),
+                            launcher_port=server.port,
+                            template_dir=template_dir,
+                        ),
+                    )
+                except FrontendStartupCancelled:
+                    pass
+            elif mode.is_launcher:
                 try:
                     children = await asyncio.to_thread(
                         _spawn_attached_frontends,
@@ -541,19 +598,20 @@ def launch_server(
                 if failure is not None:
                     raise RuntimeError(failure)
                 return
-            server = OpenEngineServer(
-                host=host,
-                port=port,
-                llm=llm,
-                model=model,
-                frontend=frontend,
-                instance_id=instance_id,
-                subagent_affinity_auth_key=subagent_affinity_auth_key,
-                metrics=metrics,
-            )
-            _disable_gc_if_requested()
-            await server.start()
-            serving = True
+            if server is None:
+                server = OpenEngineServer(
+                    host=host,
+                    port=port,
+                    llm=llm,
+                    model=model,
+                    frontend=frontend,
+                    instance_id=instance_id,
+                    subagent_affinity_auth_key=subagent_affinity_auth_key,
+                    metrics=metrics,
+                )
+                _disable_gc_if_requested()
+                await server.start()
+                serving = True
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("An OpenEngine frontend exited during startup")
             _signal_frontend_ready(mode)
@@ -575,6 +633,11 @@ def launch_server(
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
             try:
+                if cpp_host_binary is not None and children:
+                    # The C++ host cancels its in-flight requests through the engine on
+                    # SIGTERM, so it stops before this process's server and engine.
+                    await asyncio.to_thread(_terminate_attached_frontends, children)
+                    children = []
                 if server is not None:
                     await server.stop()
             finally:
@@ -594,6 +657,8 @@ def launch_server(
                             await metrics.wait_for_collection()
                         if directory is not None:
                             directory.cleanup()
+                        if cpp_support is not None:
+                            cpp_support.close()
                         if metrics_directory is not None:
                             metrics_directory.close()
                         for sig, previous in previous_handlers.items():
