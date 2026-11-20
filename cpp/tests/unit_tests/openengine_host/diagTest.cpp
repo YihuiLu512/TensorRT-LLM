@@ -19,20 +19,29 @@
 // with what the client and the fake engine saw) and the positive control of the three injection points: applied
 // equals hits (+-1) and the injected threads' CPU grows by applied x ns within 15 %.
 
+#include "corpusUtils.h"
 #include "hostHarness.h"
 
 #include "tensorrt_llm/openengine_host/diag.h"
+#include "tensorrt_llm/openengine_host/formatter.h"
+#include "tensorrt_llm/openengine_host/hmacFrame.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
+#include "tensorrt_llm/openengine_host/pickle/decoder.h"
+#include "tensorrt_llm/openengine_host/responseDecoder.h"
 #include "tensorrt_llm/openengine_host/segTime.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -478,6 +487,106 @@ TEST(SegTime, TimesEveryRecvSegmentAndReconcilesWithCounters)
     { return report["segments"].contains(name) ? report["segments"][name]["ns"].get<std::uint64_t>() : 0; };
     EXPECT_LE(ns("recv") + ns("hmac") + ns("pickle") + ns("on_batch"), ns("frame"));
     EXPECT_LE(ns("decode") + ns("dispatch"), ns("on_batch"));
+}
+
+//! Offline cost of the d1-ipc-recv work per response message on the corpus batch resp_batch_64 (a real rank0
+//! frame of 64 LlmResponse elements): HMAC check, pickle decode, ResponseDecoder (with its segment timers),
+//! StreamFormatter and protobuf serialization (what gRPC does with each message). Prints ns per message; asserts
+//! only that every round decodes all 64 items. gRPC, the stream table and locks are not in this loop.
+TEST(SegTime, OfflineRecvCostPerMessage)
+{
+    auto const corpus = t::envPath("D1_CORPUS_DIR");
+    if (corpus.empty())
+    {
+        GTEST_SKIP() << "D1_CORPUS_DIR not set";
+    }
+    std::string payload;
+    for (auto const& item : t::readManifest(corpus).at("items"))
+    {
+        if (item.at("name") == "resp_batch_64")
+        {
+            payload = t::readFile(corpus / item.at("file").get<std::string>());
+        }
+    }
+    ASSERT_FALSE(payload.empty());
+    SegTimeGuard guard;
+    configureSegTime(true);
+    HmacFrame const hmac(std::string(32, 'k'));
+    auto const frame = hmac.seal(payload);
+    pkl::Decoder const decoder;
+    ResponseDecoder const responses;
+    int const rounds = 400;
+    std::uint64_t msgs = 0;
+    std::uint64_t items = 0;
+    std::uint64_t bytes = 0;
+    std::chrono::nanoseconds tHmac{0};
+    std::chrono::nanoseconds tPickle{0};
+    std::chrono::nanoseconds tDecode{0};
+    std::chrono::nanoseconds tFormat{0};
+    std::chrono::nanoseconds tSerialize{0};
+    auto const now = [] { return std::chrono::steady_clock::now(); };
+    for (int r = 0; r < rounds; ++r)
+    {
+        auto t0 = now();
+        auto const opened = hmac.open(frame);
+        auto t1 = now();
+        ASSERT_EQ(opened.status, HmacFrame::Status::kOk);
+        auto doc = decoder.decode(opened.payload);
+        auto t2 = now();
+        auto const batch = responses.decode(doc.getRoot());
+        auto t3 = now();
+        ASSERT_EQ(batch.items.size(), 64U);
+        std::unordered_map<std::uint64_t, StreamFormatter> formatters;
+        for (auto const& it : batch.items)
+        {
+            FormatParams params;
+            params.requestId = "bench-" + std::to_string(it.clientId);
+            params.promptTokens = 128;
+            formatters.try_emplace(it.clientId, params);
+        }
+        std::vector<StreamFormatter::Output> outs(batch.items.size());
+        auto t4 = now();
+        for (std::size_t i = 0; i < batch.items.size(); ++i)
+        {
+            formatters.at(batch.items[i].clientId).format(batch.items[i], outs[i]);
+        }
+        auto t5 = now();
+        std::string wire;
+        for (auto const& out : outs)
+        {
+            for (auto const& m : out.messages)
+            {
+                wire.clear();
+                m.SerializeToString(&wire);
+                bytes += wire.size();
+                ++msgs;
+            }
+        }
+        auto t6 = now();
+        items += batch.items.size();
+        tHmac += t1 - t0;
+        tPickle += t2 - t1;
+        tDecode += t3 - t2;
+        tFormat += t5 - t4;
+        tSerialize += t6 - t5;
+    }
+    auto const per
+        = [&](std::chrono::nanoseconds d) { return static_cast<double>(d.count()) / static_cast<double>(items); };
+    auto const report = segTimeReport();
+    auto const segPer = [&](char const* name)
+    {
+        auto const& segs = report["segments"];
+        return segs.contains(name) ? segs[name]["ns"].get<double>() / static_cast<double>(items) : 0.0;
+    };
+    std::printf(
+        "OFFLINE-RECV items=%llu msgs=%llu wire_bytes_per_msg=%.1f frame_bytes=%zu ns_per_item: hmac=%.0f "
+        "pickle=%.0f decode=%.0f (allow_scan=%.0f result_bytes=%.0f) format=%.0f serialize=%.0f "
+        "total=%.0f timer_overhead_ns_per_scope=%.1f\n",
+        static_cast<unsigned long long>(items), static_cast<unsigned long long>(msgs),
+        msgs ? static_cast<double>(bytes) / static_cast<double>(msgs) : 0.0, frame.size(), per(tHmac), per(tPickle),
+        per(tDecode), segPer("allow_scan"), segPer("result_bytes"), per(tFormat), per(tSerialize),
+        per(tHmac + tPickle + tDecode + tFormat + tSerialize), report["overhead_ns_per_scope"].get<double>());
+    EXPECT_EQ(items, static_cast<std::uint64_t>(rounds) * 64U);
 }
 
 TEST(SegTime, DiagLineCarriesTheReport)
