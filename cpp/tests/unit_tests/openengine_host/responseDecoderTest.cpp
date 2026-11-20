@@ -242,6 +242,55 @@ TEST(ResponseDecoder, AllowlistCoversEveryNestedClass)
     EXPECT_NE(narrowBatch.items[1].errorMessage.find("PyResult.Diff"), std::string::npos);
 }
 
+void expectSameBatch(DecodedBatch const& a, DecodedBatch const& b)
+{
+    ASSERT_EQ(a.items.size(), b.items.size());
+    EXPECT_EQ(a.unroutable, b.unroutable);
+    for (std::size_t i = 0; i < a.items.size(); ++i)
+    {
+        EXPECT_EQ(a.items[i].kind, b.items[i].kind) << i;
+        EXPECT_EQ(a.items[i].clientId, b.items[i].clientId) << i;
+        EXPECT_EQ(a.items[i].hostDecodeError, b.items[i].hostDecodeError) << i;
+        EXPECT_EQ(a.items[i].errorMessage, b.items[i].errorMessage) << i;
+        EXPECT_EQ(a.items[i].result.outputTokenIds, b.items[i].result.outputTokenIds) << i;
+    }
+}
+
+//! decode(Document) checks the allowlist once per frame; it must give what the per-element walk gives, with and
+//! without a foreign class in the frame, and with a class that only the narrower allowlist rejects.
+TEST(ResponseDecoder, DocumentOverloadMatchesThePerElementWalk)
+{
+    ResultFields f;
+    f.outputTokenIds = {{1}};
+    f.finishReasons = {0};
+    pkl::Document clean;
+    clean.setRoot(clean.makeList({t::llmResponse(clean, 9, t::llmResult(clean, encodeResultFields(f), false, 0)),
+        t::llmResponse(clean, 10, t::llmResult(clean, encodeResultFields(f), true, 0))}));
+    pkl::Document dirty;
+    auto* foreign = dirty.makeReduce(dirty.makeGlobal("os", "system"), dirty.makeTuple({dirty.makeStr("true")}));
+    dirty.setRoot(dirty.makeList({t::llmResponse(dirty, 9, t::llmResult(dirty, encodeResultFields(f), false, 0)),
+        t::llmResponse(dirty, 10, t::llmResult(dirty, encodeResultFields(f), false, 0, foreign))}));
+    ResponseAllowlist narrow;
+    for (auto const* name : {"LlmResponse", "LlmResult", "PyResult"})
+    {
+        narrow.add(t::kLlmRequestModule, name);
+    }
+    for (auto const* doc : {&clean, &dirty})
+    {
+        for (auto const& decoder : {ResponseDecoder(), ResponseDecoder(narrow)})
+        {
+            auto const byRoot = decoder.decode(doc->getRoot());
+            auto const byDoc = decoder.decode(*doc);
+            expectSameBatch(byRoot, byDoc);
+        }
+    }
+    auto const dirtyBatch = ResponseDecoder().decode(dirty);
+    ASSERT_EQ(dirtyBatch.items.size(), 2U);
+    EXPECT_EQ(dirtyBatch.items[0].kind, ResponseItem::Kind::kResult);
+    EXPECT_NE(dirtyBatch.items[1].errorMessage.find("os.system"), std::string::npos);
+    EXPECT_EQ(ResponseDecoder(narrow).decode(clean).items[0].kind, ResponseItem::Kind::kError); // PyResult.Diff
+}
+
 TEST(ResponseDecoder, AllowlistFromTemplateFields)
 {
     auto const a = ResponseAllowlist::fromTemplateFields(
@@ -287,6 +336,7 @@ TEST(ResponseDecoderCorpus, MatchesPythonReference)
         }
         auto const got = decoder.decode(doc.getRoot());
         ASSERT_TRUE(got.unroutable.empty()) << got.unroutable.front();
+        expectSameBatch(got, decoder.decode(doc));
         ASSERT_EQ(got.items.size(), expected.size());
         ++batches;
         for (std::size_t i = 0; i < expected.size(); ++i)

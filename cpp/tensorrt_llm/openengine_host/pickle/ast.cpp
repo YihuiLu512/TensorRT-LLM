@@ -250,7 +250,12 @@ std::string Int::toHex() const
 
 Node* Document::make(Node::Value value)
 {
-    return &mNodes.emplace_back(Node{std::move(value)});
+    auto& n = mNodes.emplace_back(Node{std::move(value), mNodes.size()});
+    if (n.is<Global>())
+    {
+        mGlobals.push_back(&n);
+    }
+    return &n;
 }
 
 Node* Document::makeNone()
@@ -323,6 +328,11 @@ Node* Document::makeNewObj(Node* cls, Node* args)
 Node* Document::getRoot() const noexcept
 {
     return mRoot;
+}
+
+std::vector<Node const*> const& Document::getGlobals() const noexcept
+{
+    return mGlobals;
 }
 
 void Document::setRoot(Node* root) noexcept

@@ -99,10 +99,15 @@ public:
     //! Decodes the root of one lane frame. Never throws for malformed content: an element that cannot be read
     //! becomes an kError item (hostDecodeError) when its client id is known, an unroutable entry otherwise.
     [[nodiscard]] DecodedBatch decode(pkl::Node const* root) const;
+    //! decode(doc.getRoot()), checking the allowlist once per frame: when every Global the Document holds is on the
+    //! allowlist no element can reach a foreign class, so the per-element walk is skipped (same result).
+    [[nodiscard]] DecodedBatch decode(pkl::Document const& doc) const;
 
     [[nodiscard]] ResponseAllowlist const& getAllowlist() const noexcept;
 
 private:
+    [[nodiscard]] DecodedBatch decodeElements(pkl::Node const* root, bool scanElements) const;
+
     ResponseAllowlist mAllowlist;
     ResultBytesDecoder mDecodeResult;
 };

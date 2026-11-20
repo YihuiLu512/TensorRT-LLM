@@ -202,6 +202,9 @@ struct Node
         Global, Object>;
 
     Value value;
+    //! Position in the owning Document (0, 1, 2, ... in allocation order); lets tree walks keep per-node state in a
+    //! vector instead of a hash map.
+    std::size_t index = 0;
 
     [[nodiscard]] Kind kind() const noexcept
     {
@@ -275,8 +278,12 @@ public:
     //! Number of nodes allocated by this Document.
     [[nodiscard]] std::size_t size() const noexcept;
 
+    //! Every Global node of this Document, in allocation order.
+    [[nodiscard]] std::vector<Node const*> const& getGlobals() const noexcept;
+
 private:
     std::deque<Node> mNodes;
+    std::vector<Node const*> mGlobals;
     Node* mRoot = nullptr;
 };
 

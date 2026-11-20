@@ -21,8 +21,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace tensorrt_llm::oehost::pkl
 {
@@ -144,13 +142,31 @@ private:
         return s;
     }
 
-    Node* newNode(Node::Value v)
+    void countNode()
     {
-        if (mDoc.size() >= mLimits.maxNodes)
+        if (mNodes >= mLimits.maxNodes)
         {
             fail(Code::kLimitExceeded, "more than maxNodes nodes");
         }
+        ++mNodes;
+    }
+
+    Node* newNode(Node::Value v)
+    {
+        countNode();
         return mDoc.make(std::move(v));
+    }
+
+    //! None, True and False are immutable: one node each per Document, shared by every occurrence (each occurrence
+    //! still counts against maxNodes).
+    Node* sharedScalar(Node*& slot, Node::Value v)
+    {
+        countNode();
+        if (slot == nullptr)
+        {
+            slot = mDoc.make(std::move(v));
+        }
+        return slot;
     }
 
     std::size_t fence() const
@@ -253,6 +269,10 @@ private:
     std::vector<std::size_t> mMarks;
     std::vector<Node*> mMemo;
     std::size_t mMemoCount = 0;
+    std::size_t mNodes = 0; //!< Values created, shared scalars included (what maxNodes bounds).
+    Node* mNone = nullptr;
+    Node* mTrue = nullptr;
+    Node* mFalse = nullptr;
 };
 
 Node* Machine::stringNode(std::size_t n, bool unicode)
@@ -323,9 +343,9 @@ void Machine::step(std::uint8_t opcode)
     }
     case op::kPopMark: (void) popMark(); break;
     case op::kDup: push(top()); break;
-    case op::kNone: push(newNode(None{})); break;
-    case op::kNewTrue: push(newNode(true)); break;
-    case op::kNewFalse: push(newNode(false)); break;
+    case op::kNone: push(sharedScalar(mNone, None{})); break;
+    case op::kNewTrue: push(sharedScalar(mTrue, true)); break;
+    case op::kNewFalse: push(sharedScalar(mFalse, false)); break;
     case op::kBinInt:
         push(newNode(Int::fromInt64(static_cast<std::int32_t>(static_cast<std::uint32_t>(takeUnsignedLE(k4))))));
         break;
@@ -550,8 +570,9 @@ void Machine::step(std::uint8_t opcode)
 
 std::size_t Machine::depthOf(Node* root)
 {
-    std::unordered_map<Node const*, std::size_t> height;
-    std::unordered_set<Node const*> onPath;
+    // Per-node state indexed by Node::index (every node here belongs to mDoc): height 0 = not computed yet.
+    std::vector<std::size_t> height(mDoc.size(), 0);
+    std::vector<char> onPath(mDoc.size(), 0);
     std::vector<std::pair<Node*, bool>> work{{root, false}};
     while (!work.empty())
     {
@@ -559,16 +580,16 @@ std::size_t Machine::depthOf(Node* root)
         work.pop_back();
         if (!expanded)
         {
-            if (height.count(n) != 0 || onPath.count(n) != 0)
+            if (height[n->index] != 0 || onPath[n->index] != 0)
             {
                 continue;
             }
-            onPath.insert(n);
+            onPath[n->index] = 1;
             work.emplace_back(n, true);
             detail::forEachChildSlot(*n,
                 [&](Node*& c)
                 {
-                    if (c != nullptr && height.count(c) == 0 && onPath.count(c) == 0)
+                    if (c != nullptr && height[c->index] == 0 && onPath[c->index] == 0)
                     {
                         work.emplace_back(c, false);
                     }
@@ -579,20 +600,19 @@ std::size_t Machine::depthOf(Node* root)
         detail::forEachChildSlot(*n,
             [&](Node*& c)
             {
-                auto const it = c == nullptr ? height.end() : height.find(c);
-                if (it != height.end())
+                if (c != nullptr && height[c->index] != 0)
                 {
-                    h = std::max(h, it->second + 1);
+                    h = std::max(h, height[c->index] + 1);
                 }
             });
-        onPath.erase(n);
-        height[n] = h;
+        onPath[n->index] = 0;
+        height[n->index] = h;
         if (h > mLimits.maxDepth)
         {
             throw PickleError(Code::kLimitExceeded, "tree deeper than maxDepth (" + std::to_string(h) + ")");
         }
     }
-    return height.at(root);
+    return height[root->index];
 }
 
 Document Machine::run(DecodeStats* stats)
@@ -623,7 +643,7 @@ Document Machine::run(DecodeStats* stats)
     if (stats != nullptr)
     {
         *stats = DecodeStats{
-            .protocol = mProtocol, .nodes = mDoc.size(), .memoSize = mMemo.size(), .depth = depth, .opcodes = mOpcodes};
+            .protocol = mProtocol, .nodes = mNodes, .memoSize = mMemo.size(), .depth = depth, .opcodes = mOpcodes};
     }
     return std::move(mDoc);
 }

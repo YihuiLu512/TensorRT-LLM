@@ -266,6 +266,26 @@ ResponseAllowlist const& ResponseDecoder::getAllowlist() const noexcept
 
 DecodedBatch ResponseDecoder::decode(pkl::Node const* root) const
 {
+    return decodeElements(root, true);
+}
+
+DecodedBatch ResponseDecoder::decode(pkl::Document const& doc) const
+{
+    bool allAllowed = true;
+    for (auto const* g : doc.getGlobals())
+    {
+        auto const& v = g->as<pkl::Global>();
+        if (!mAllowlist.contains(v.module, v.name))
+        {
+            allAllowed = false;
+            break;
+        }
+    }
+    return decodeElements(doc.getRoot(), !allAllowed);
+}
+
+DecodedBatch ResponseDecoder::decodeElements(pkl::Node const* root, bool scanElements) const
+{
     SegScope decodeScope(Seg::kDecode);
     DecodedBatch batch;
     if (root == nullptr || !root->is<pkl::List>())
@@ -360,6 +380,7 @@ DecodedBatch ResponseDecoder::decode(pkl::Node const* root) const
                 throw ElementError{"unsupported response element " + globalName(cls)};
             }
             std::string foreign;
+            if (scanElements)
             {
                 SegScope scanScope(Seg::kAllowScan);
                 foreign = findForeignGlobal(element, mAllowlist);
