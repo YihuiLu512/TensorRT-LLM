@@ -462,8 +462,8 @@ TEST(SegTime, TimesEveryRecvSegmentAndReconcilesWithCounters)
     auto const overhead = report["overhead_ns_per_scope"].get<double>();
     EXPECT_GT(overhead, 0.0);
     EXPECT_LT(overhead, 2000.0);
-    for (char const* name : {"poll", "recv", "hmac", "pickle", "on_batch", "frame", "decode", "allow_scan",
-             "result_bytes", "dispatch", "find", "lock_wait", "format", "enqueue", "pump_recv", "write_done"})
+    for (char const* name : {"poll", "recv", "hmac", "pickle", "on_batch", "frame", "decode", "result_bytes",
+             "dispatch", "find", "lock_wait", "format", "enqueue", "pump_recv", "write_done"})
     {
         EXPECT_GT(segN(report, name), 0U) << name;
     }
@@ -523,6 +523,7 @@ TEST(SegTime, OfflineRecvCostPerMessage)
     std::chrono::nanoseconds tHmac{0};
     std::chrono::nanoseconds tPickle{0};
     std::chrono::nanoseconds tDecode{0};
+    std::chrono::nanoseconds tWalk{0};
     std::chrono::nanoseconds tFormat{0};
     std::chrono::nanoseconds tSerialize{0};
     auto const now = [] { return std::chrono::steady_clock::now(); };
@@ -534,8 +535,11 @@ TEST(SegTime, OfflineRecvCostPerMessage)
         ASSERT_EQ(opened.status, HmacFrame::Status::kOk);
         auto doc = decoder.decode(opened.payload);
         auto t2 = now();
-        auto const batch = responses.decode(doc.getRoot());
+        auto const walked = responses.decode(doc.getRoot()); // per-element allowlist walk
+        auto t3a = now();
+        auto const batch = responses.decode(doc);            // allowlist checked once per frame (what onBatch uses)
         auto t3 = now();
+        ASSERT_EQ(walked.items.size(), batch.items.size());
         ASSERT_EQ(batch.items.size(), 64U);
         std::unordered_map<std::uint64_t, StreamFormatter> formatters;
         for (auto const& it : batch.items)
@@ -567,7 +571,8 @@ TEST(SegTime, OfflineRecvCostPerMessage)
         items += batch.items.size();
         tHmac += t1 - t0;
         tPickle += t2 - t1;
-        tDecode += t3 - t2;
+        tWalk += t3a - t2;
+        tDecode += t3 - t3a;
         tFormat += t5 - t4;
         tSerialize += t6 - t5;
     }
@@ -581,11 +586,12 @@ TEST(SegTime, OfflineRecvCostPerMessage)
     };
     std::printf(
         "OFFLINE-RECV items=%llu msgs=%llu wire_bytes_per_msg=%.1f frame_bytes=%zu ns_per_item: hmac=%.0f "
-        "pickle=%.0f decode=%.0f (allow_scan=%.0f result_bytes=%.0f) format=%.0f serialize=%.0f "
+        "pickle=%.0f decode=%.0f (decode_with_element_walk=%.0f allow_scan=%.0f result_bytes=%.0f) format=%.0f "
+        "serialize=%.0f "
         "total=%.0f timer_overhead_ns_per_scope=%.1f\n",
         static_cast<unsigned long long>(items), static_cast<unsigned long long>(msgs),
         msgs ? static_cast<double>(bytes) / static_cast<double>(msgs) : 0.0, frame.size(), per(tHmac), per(tPickle),
-        per(tDecode), segPer("allow_scan"), segPer("result_bytes"), per(tFormat), per(tSerialize),
+        per(tDecode), per(tWalk), segPer("allow_scan"), segPer("result_bytes") / 2, per(tFormat), per(tSerialize),
         per(tHmac + tPickle + tDecode + tFormat + tSerialize), report["overhead_ns_per_scope"].get<double>());
     EXPECT_EQ(items, static_cast<std::uint64_t>(rounds) * 64U);
 }

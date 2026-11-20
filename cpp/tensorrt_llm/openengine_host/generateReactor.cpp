@@ -131,6 +131,10 @@ GenerateRuntime::GenerateRuntime(RequestEncoder encoder, ResponseDecoder decoder
     , mSubmit(std::move(submit))
     , mConfig(config)
 {
+    for (std::uint32_t i = 0; i < mConfig.dispatchThreads; ++i)
+    {
+        mShards.push_back(std::make_unique<DispatchShard>());
+    }
 }
 
 GenerateRuntime::~GenerateRuntime()
@@ -140,12 +144,19 @@ GenerateRuntime::~GenerateRuntime()
 
 void GenerateRuntime::start()
 {
-    if (mWatchdog.joinable())
+    if (!mWatchdog.joinable())
     {
-        return;
+        mWatchdogStop = false;
+        mWatchdog = std::thread([this] { watchdogLoop(); });
     }
-    mWatchdogStop = false;
-    mWatchdog = std::thread([this] { watchdogLoop(); });
+    if (!mShards.empty() && !mShardsRunning.load() && !mShards.front()->thread.joinable())
+    {
+        for (std::size_t k = 0; k < mShards.size(); ++k)
+        {
+            mShards[k]->thread = std::thread([this, k] { dispatchLoop(*mShards[k], k); });
+        }
+        mShardsRunning.store(true);
+    }
 }
 
 void GenerateRuntime::stop()
@@ -158,6 +169,68 @@ void GenerateRuntime::stop()
     if (mWatchdog.joinable())
     {
         mWatchdog.join();
+    }
+    mShardsRunning.store(false);
+    for (auto& shard : mShards)
+    {
+        {
+            std::lock_guard<std::mutex> lock(shard->mutex);
+            shard->stop = true;
+        }
+        shard->work.notify_all();
+        shard->space.notify_all();
+    }
+    for (auto& shard : mShards)
+    {
+        if (shard->thread.joinable())
+        {
+            shard->thread.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mShardsStateMutex);
+        mShardsJoined = true;
+    }
+    mShardsStateCv.notify_all();
+}
+
+void GenerateRuntime::dispatchLoop(DispatchShard& shard, std::size_t index)
+{
+    setCurrentThreadName("d1-dispatch-" + std::to_string(index));
+    std::unique_lock<std::mutex> lock(shard.mutex);
+    while (true)
+    {
+        shard.work.wait(lock, [&shard] { return shard.stop || !shard.queue.empty(); });
+        if (shard.queue.empty())
+        {
+            break; // stop, and everything queued before it is dispatched
+        }
+        auto items = std::move(shard.queue.front());
+        shard.queue.pop_front();
+        shard.busy = true;
+        lock.unlock();
+        shard.space.notify_one();
+        for (auto const& item : items)
+        {
+            SegScope dispatchScope(Seg::kDispatch);
+            dispatch(item);
+        }
+        lock.lock();
+        shard.busy = false;
+        if (shard.queue.empty())
+        {
+            shard.idle.notify_all();
+        }
+    }
+    shard.idle.notify_all();
+}
+
+void GenerateRuntime::flushDispatch()
+{
+    for (auto& shard : mShards)
+    {
+        std::unique_lock<std::mutex> lock(shard->mutex);
+        shard->idle.wait(lock, [&shard] { return shard->queue.empty() && !shard->busy; });
     }
 }
 
@@ -277,17 +350,63 @@ grpc::ServerWriteReactor<oe::GenerateResponse>* GenerateRuntime::generate(
 void GenerateRuntime::onBatch(pkl::Document&& batch)
 {
     mCounters.hf.fetch_add(1);
-    auto const decoded = mDecoder.decode(batch.getRoot());
+    auto decoded = mDecoder.decode(batch);
     for (auto const& reason : decoded.unroutable)
     {
         countAndLog(mCounters.unroutable, LogLevel::kWarning, "response_unroutable", {{"reason", reason}});
     }
-    for (auto const& item : decoded.items)
+    bool const sharded = mShardsRunning.load();
+    std::vector<std::vector<ResponseItem>> perShard(sharded ? mShards.size() : 0);
+    for (auto& item : decoded.items)
     {
         mCounters.hd.fetch_add(1);
         injectPoint(InjectSite::kHd);
-        SegScope dispatchScope(Seg::kDispatch);
-        dispatch(item);
+        if (!sharded)
+        {
+            SegScope dispatchScope(Seg::kDispatch);
+            dispatch(item);
+            continue;
+        }
+        // Client ids of this host differ in the counter bits; consecutive requests go to consecutive threads.
+        perShard[(item.clientId & kClientCounterMask) % perShard.size()].push_back(std::move(item));
+    }
+    for (std::size_t k = 0; k < perShard.size(); ++k)
+    {
+        if (perShard[k].empty())
+        {
+            continue;
+        }
+        auto& shard = *mShards[k];
+        bool queued = false;
+        {
+            std::unique_lock<std::mutex> lock(shard.mutex);
+            if (shard.queue.size() >= mConfig.dispatchQueueFrames && !shard.stop)
+            {
+                SegScope waitScope(Seg::kDispatchWait);
+                shard.space.wait(lock, [&] { return shard.stop || shard.queue.size() < mConfig.dispatchQueueFrames; });
+            }
+            if (!shard.stop)
+            {
+                shard.queue.push_back(std::move(perShard[k]));
+                queued = true;
+            }
+        }
+        if (queued)
+        {
+            shard.work.notify_one();
+            continue;
+        }
+        // stop() is under way: once the dispatch threads are gone (they dispatch what they hold first), this thread
+        // dispatches the rest itself, so a request's items still go out in lane order.
+        {
+            std::unique_lock<std::mutex> lock(mShardsStateMutex);
+            mShardsStateCv.wait(lock, [this] { return mShardsJoined; });
+        }
+        for (auto const& item : perShard[k])
+        {
+            SegScope dispatchScope(Seg::kDispatch);
+            dispatch(item);
+        }
     }
 }
 
@@ -573,6 +692,7 @@ void GenerateRuntime::watchdogTick(SteadyClock::time_point now)
 
 void GenerateRuntime::onEngineDead()
 {
+    flushDispatch(); // the responses the lane delivered before the end are dispatched first
     mEngineDead.store(true);
     std::size_t ended = 0;
     for (auto const& state : mTable.snapshot())
@@ -669,6 +789,11 @@ GenerateRuntime::QueueStats GenerateRuntime::queueStats() const
         stats.queued += state->queue.size();
         stats.maxQueued = std::max(stats.maxQueued, state->queue.size());
         stats.writing += state->writing ? 1 : 0;
+    }
+    for (auto const& shard : mShards)
+    {
+        std::lock_guard<std::mutex> lock(shard->mutex);
+        stats.dispatchQueuedFrames += shard->queue.size();
     }
     return stats;
 }

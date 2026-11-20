@@ -338,7 +338,8 @@ nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc
         auto const q = runtime->queueStats();
         j["queues"] = {{"in_flight", runtime->getTable().size()}, {"live_streams", runtime->liveStreams()},
             {"active_request_ids", runtime->getTable().activeRequestIds()}, {"outbound_queued", q.queued},
-            {"outbound_max_stream", q.maxQueued}, {"writing", q.writing}};
+            {"outbound_max_stream", q.maxQueued}, {"writing", q.writing},
+            {"dispatch_queued_frames", q.dispatchQueuedFrames}};
         j["engine_dead"] = runtime->isEngineDead();
     }
     else

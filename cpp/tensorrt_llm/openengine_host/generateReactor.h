@@ -22,8 +22,12 @@
 //!   - gRPC callback threads: generate() creates one ServerWriteReactor per call, builds the engine request and hands
 //!     it to the IPC submit function; OnWriteDone writes the next queued message (one write in flight per stream);
 //!     OnCancel sends a CancellingRequest.
-//!   - d1-ipc-recv: onBatch() decodes a result frame, formats every item and queues the messages on its stream in
-//!     arrival order (single thread, so per-request order is the lane order); onEngineDead() ends every stream.
+//!   - d1-ipc-recv: onBatch() decodes a result frame. With GenerateConfig::dispatchThreads = 0 it also formats every
+//!     item and queues the messages on its stream; otherwise it hands the items to the d1-dispatch-<k> threads, each
+//!     item to thread (client counter mod N), one batch per thread and frame. Either way the items of one request are
+//!     dispatched by one thread in lane order. onEngineDead() first waits for the dispatch threads to finish what the
+//!     lane delivered before it, then ends every stream.
+//!   - d1-dispatch-<k>: format, queue and (when the stream is idle) start the write of each item it is given.
 //!   - d1-watchdog: stall detection (a message not written for stallTimeout) and the cancel grace period.
 
 #include "tensorrt_llm/openengine_host/formatter.h"
@@ -41,12 +45,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace grpc
 {
@@ -81,6 +87,10 @@ struct GenerateConfig
     std::chrono::milliseconds cancelGrace{5000};   //!< How long a cancelled request waits for its terminal response.
     std::chrono::milliseconds watchdogPeriod{0};   //!< 0: stallTimeout / 30, clamped to [5 ms, 1 s].
     std::uint32_t maxInflight = 0;                 //!< 0: unlimited.
+    //! 0: d1-ipc-recv dispatches every item itself. N > 0: N d1-dispatch-<k> threads (started by start()).
+    std::uint32_t dispatchThreads = 0;
+    //! Frames queued per dispatch thread before d1-ipc-recv waits (and the lane backs up to rank0).
+    std::size_t dispatchQueueFrames = 64;
     //! Tests only (V-16 positive control): cancellations are counted as sent but never reach rank0.
     bool dropCancels = false;
 };
@@ -125,9 +135,10 @@ public:
     GenerateRuntime& operator=(GenerateRuntime const&) = delete;
     ~GenerateRuntime();
 
-    //! Starts the d1-watchdog thread.
+    //! Starts the d1-watchdog thread and the dispatch threads (GenerateConfig::dispatchThreads).
     void start();
-    //! Stops the watchdog. Streams are left as they are (shut the gRPC server down first).
+    //! Stops the watchdog and the dispatch threads (after they dispatched what is queued); later batches are
+    //! dispatched by the caller. Streams are left as they are (shut the gRPC server down first).
     void stop();
 
     //! Inference.Generate handler body: returns the reactor for the call.
@@ -165,9 +176,10 @@ public:
     //! Outbound queue depths over the streams whose RPC is not done (diagnostics).
     struct QueueStats
     {
-        std::size_t queued = 0;    //!< Messages formatted but not yet written, over all streams.
-        std::size_t maxQueued = 0; //!< Largest single-stream queue.
-        std::size_t writing = 0;   //!< Streams with a write in flight.
+        std::size_t queued = 0;               //!< Messages formatted but not yet written, over all streams.
+        std::size_t maxQueued = 0;            //!< Largest single-stream queue.
+        std::size_t writing = 0;              //!< Streams with a write in flight.
+        std::size_t dispatchQueuedFrames = 0; //!< Frames waiting for a dispatch thread, over all of them.
     };
 
     [[nodiscard]] QueueStats queueStats() const;
@@ -210,6 +222,23 @@ private:
     bool sendCancel(std::uint64_t clientId);
     void watchdogLoop();
 
+    //! One dispatch thread and its queue of item batches (one batch per frame).
+    struct DispatchShard
+    {
+        std::mutex mutex;
+        std::condition_variable work;  //!< A batch was queued, or stop.
+        std::condition_variable space; //!< A batch was taken off the queue.
+        std::condition_variable idle;  //!< The queue is empty and no batch is being dispatched.
+        std::deque<std::vector<ResponseItem>> queue;
+        bool busy = false;
+        bool stop = false;
+        std::thread thread;
+    };
+
+    void dispatchLoop(DispatchShard& shard, std::size_t index);
+    //! Waits until every dispatch thread has dispatched what was queued before the call.
+    void flushDispatch();
+
     RequestEncoder mEncoder;
     ResponseDecoder mDecoder;
     Submit mSubmit;
@@ -229,6 +258,12 @@ private:
     //! the watchdog wakes then instead of at the next period, so a stall is detected on time, not up to a period late.
     std::atomic<SteadyClock::rep> mNextStallDue{SteadyClock::time_point::max().time_since_epoch().count()};
     std::thread mWatchdog;
+
+    std::vector<std::unique_ptr<DispatchShard>> mShards;
+    std::atomic<bool> mShardsRunning{false}; //!< onBatch hands items to the dispatch threads.
+    std::mutex mShardsStateMutex;
+    std::condition_variable mShardsStateCv;
+    bool mShardsJoined = false; //!< stop() joined the dispatch threads (guarded by mShardsStateMutex).
 };
 
 } // namespace tensorrt_llm::oehost

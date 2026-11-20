@@ -105,6 +105,7 @@ oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
 {
     oeh::GenerateConfig c;
     c.maxInflight = o.maxInflight;
+    c.dispatchThreads = o.dispatchThreads;
     if (char const* v = std::getenv("TLLM_D1_STALL_TIMEOUT_MS"); v != nullptr && *v != '\0')
     {
         c.stallTimeout = std::chrono::milliseconds{std::stoll(v)};
@@ -185,9 +186,10 @@ nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, in
         {"git_sha", OEHOST_GIT_SHA}, {"sanitize", OEHOST_SANITIZE_INFO}, {"pid", ::getpid()}, {"ppid", ::getppid()},
         {"frontend_id", a.frontendId}, {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint},
         {"template", o.templatePath}, {"template_model", templateModel}, {"grpc_threads", o.grpcThreads},
-        {"max_inflight", o.maxInflight}, {"coalesce_on_backlog", o.coalesceOnBacklog}, {"inject", injectJson},
-        {"segtime", oeh::segTimeEnabled()}, {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName},
-        {"diag_jsonl", "diag.jsonl"}, {"threads", threads}};
+        {"dispatch_threads", o.dispatchThreads}, {"max_inflight", o.maxInflight},
+        {"coalesce_on_backlog", o.coalesceOnBacklog}, {"inject", injectJson}, {"segtime", oeh::segTimeEnabled()},
+        {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"},
+        {"threads", threads}};
 }
 
 } // namespace
@@ -267,6 +269,7 @@ int main(int argc, char** argv)
             {"frontend_id", std::to_string(attach.frontendId)}, {"request_addr", attach.requestAddr},
             {"result_addr", attach.resultAddr()}, {"listen", opts.listen}, {"launcher_endpoint", opts.launcherEndpoint},
             {"template", opts.templatePath}, {"grpc_threads", std::to_string(opts.grpcThreads)},
+            {"dispatch_threads", std::to_string(opts.dispatchThreads)},
             {"max_inflight", std::to_string(opts.maxInflight)},
             {"coalesce_on_backlog", opts.coalesceOnBacklog ? "true" : "false"}, {"diag_out", opts.diagOut}});
 

@@ -93,6 +93,11 @@ CliOptions parseCli(std::vector<std::string> const& args)
                 throw CliError("--grpc-threads must be at least 1");
             }
         }
+        else if (name == "--dispatch-threads")
+        {
+            constexpr std::uint64_t kMaxDispatchThreads = 64;
+            o.dispatchThreads = static_cast<std::uint32_t>(parseNumber(name, takeValue(), kMaxDispatchThreads));
+        }
         else if (name == "--max-inflight")
         {
             o.maxInflight
@@ -143,7 +148,8 @@ CliOptions parseCli(std::vector<std::string> const& args)
 std::string cliUsage()
 {
     return "usage: trtllm-openengine-host --listen HOST:PORT [--launcher-endpoint HOST:PORT] [--template PATH]\n"
-           "         [--grpc-threads N (4)] [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog]\n"
+           "         [--grpc-threads N (4)] [--dispatch-threads N (2; 0 = on d1-ipc-recv)]\n"
+           "         [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog]\n"
            "         [--diag-out DIR] [--segtime] [--log-level error|warning|info|debug (info)]\n"
            "Attach information is read from TLLM_EXECUTOR_ATTACH_INFO and TLLM_EXECUTOR_FRONTEND_ID; READY is\n"
            "written to the pipe in TLLM_FRONTEND_READY_FD.\n";

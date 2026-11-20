@@ -74,6 +74,7 @@ char const* segName(Seg seg) noexcept
     case Seg::kStartWriteRecv: return "start_write_recv";
     case Seg::kWriteDone: return "write_done";
     case Seg::kStartWriteGrpc: return "start_write_grpc";
+    case Seg::kDispatchWait: return "dispatch_wait";
     case Seg::kCalibrate: return "calibrate";
     case Seg::kCount: break;
     }

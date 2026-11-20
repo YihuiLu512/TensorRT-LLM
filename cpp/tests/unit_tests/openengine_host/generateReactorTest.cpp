@@ -67,11 +67,13 @@ struct StreamResult
     grpc::Status status;
 };
 
-class GenerateTest : public ::testing::Test
+//! Every test runs with dispatch on d1-ipc-recv (parameter 0) and with two d1-dispatch threads (parameter 2).
+class GenerateTest : public ::testing::TestWithParam<std::uint32_t>
 {
 protected:
     void start(GenerateConfig config = {}, std::chrono::microseconds tick = 1000us)
     {
+        config.dispatchThreads = GetParam();
         char dirTemplate[] = "/tmp/d1w6-XXXXXX";
         ASSERT_NE(::mkdtemp(dirTemplate), nullptr);
         mDir = dirTemplate;
@@ -193,7 +195,7 @@ void expectNormalStream(StreamResult const& r, std::uint32_t maxTokens, std::uin
     EXPECT_EQ(last.usage().cached_prompt_tokens(), 3U);
 }
 
-TEST_F(GenerateTest, StreamsWithMaxTokens)
+TEST_P(GenerateTest, StreamsWithMaxTokens)
 {
     start();
     for (std::uint32_t maxTokens : {1U, 33U, 128U})
@@ -205,9 +207,11 @@ TEST_F(GenerateTest, StreamsWithMaxTokens)
     expectNormalStream(generate(makeRequest("multi", 33, 500, Mode::kNormal, 4)), 33, 500, 4);
 }
 
-TEST_F(GenerateTest, ConcurrentStreamsDoNotMix)
+TEST_P(GenerateTest, ConcurrentStreamsDoNotMix)
 {
-    start();
+    GenerateConfig config;
+    config.dispatchQueueFrames = 1; // with dispatch threads, d1-ipc-recv often waits for a free queue slot
+    start(config);
     constexpr int kStreams = 64;
     std::vector<StreamResult> results(kStreams);
     std::vector<std::thread> clients;
@@ -244,7 +248,7 @@ TEST_F(GenerateTest, ConcurrentStreamsDoNotMix)
     EXPECT_EQ(mRank0->badFrames(), 0U);
 }
 
-TEST_F(GenerateTest, RejectionsBeforeSubmission)
+TEST_P(GenerateTest, RejectionsBeforeSubmission)
 {
     start();
     auto empty = generate(makeRequest("", 4, 1));
@@ -275,7 +279,7 @@ TEST_F(GenerateTest, RejectionsBeforeSubmission)
     EXPECT_EQ(mRuntime->getCounters().rejected.load(), 3U);
 }
 
-TEST_F(GenerateTest, ClientCancelSendsCancellingRequest)
+TEST_P(GenerateTest, ClientCancelSendsCancellingRequest)
 {
     start();
     grpc::ClientContext ctx;
@@ -300,7 +304,7 @@ TEST_F(GenerateTest, ClientCancelSendsCancellingRequest)
     expectNormalStream(generate(makeRequest("cancel-me", 2, 7)), 2, 7); // request id released
 }
 
-TEST_F(GenerateTest, CancelGracePeriodDropsSilentRequests)
+TEST_P(GenerateTest, CancelGracePeriodDropsSilentRequests)
 {
     GenerateConfig config;
     config.cancelGrace = 300ms;
@@ -320,7 +324,7 @@ TEST_F(GenerateTest, CancelGracePeriodDropsSilentRequests)
     EXPECT_TRUE(waitFor([&] { return mRuntime->getCounters().lateResponses.load() > 0; }));
 }
 
-TEST_F(GenerateTest, ControlAbortEndsWithCancelledEvent)
+TEST_P(GenerateTest, ControlAbortEndsWithCancelledEvent)
 {
     start();
     grpc::ClientContext ctx;
@@ -340,7 +344,7 @@ TEST_F(GenerateTest, ControlAbortEndsWithCancelledEvent)
     EXPECT_TRUE(last.has_usage());
 }
 
-TEST_F(GenerateTest, EngineErrorEndsStreamAndAbortsRequest)
+TEST_P(GenerateTest, EngineErrorEndsStreamAndAbortsRequest)
 {
     start();
     auto r = generate(makeRequest("err", 10, 1, Mode::kError));
@@ -358,7 +362,7 @@ TEST_F(GenerateTest, EngineErrorEndsStreamAndAbortsRequest)
 
 //! V-18 with a 1 s timeout: a client that stops reading gets, once it reads again, the message that was stuck and
 //! then a retryable OVERLOADED error; the engine request is cancelled; a concurrent stream is unaffected.
-TEST_F(GenerateTest, SlowReaderWatchdog)
+TEST_P(GenerateTest, SlowReaderWatchdog)
 {
     GenerateConfig config;
     config.stallTimeout = 1000ms;
@@ -399,7 +403,7 @@ TEST_F(GenerateTest, SlowReaderWatchdog)
         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(stallAfter).count()), rest.size());
 }
 
-TEST_F(GenerateTest, QueueBoundOverloadsStream)
+TEST_P(GenerateTest, QueueBoundOverloadsStream)
 {
     GenerateConfig config;
     config.stallTimeout = 60000ms;
@@ -422,7 +426,7 @@ TEST_F(GenerateTest, QueueBoundOverloadsStream)
     EXPECT_EQ(mRuntime->getCounters().stalls.load(), 0U);
 }
 
-TEST_F(GenerateTest, EngineSentinelEndsEveryStream)
+TEST_P(GenerateTest, EngineSentinelEndsEveryStream)
 {
     start();
     std::vector<std::unique_ptr<grpc::ClientContext>> ctxs;
@@ -452,7 +456,7 @@ TEST_F(GenerateTest, EngineSentinelEndsEveryStream)
     EXPECT_EQ(generate(makeRequest("after", 1, 1)).status.error_code(), grpc::StatusCode::INTERNAL);
 }
 
-TEST_F(GenerateTest, DrainCancelsInFlightRequests)
+TEST_P(GenerateTest, DrainCancelsInFlightRequests)
 {
     start();
     grpc::ClientContext ctx;
@@ -472,7 +476,7 @@ TEST_F(GenerateTest, DrainCancelsInFlightRequests)
     EXPECT_EQ(generate(makeRequest("late", 1, 1)).status.error_code(), grpc::StatusCode::UNAVAILABLE);
 }
 
-TEST_F(GenerateTest, UnansweredDrainEndsStreamsWithInternal)
+TEST_P(GenerateTest, UnansweredDrainEndsStreamsWithInternal)
 {
     // The drain's cancellations never reach rank0, as when it died: main ends what is left like the lane sentinel.
     GenerateConfig config;
@@ -497,5 +501,9 @@ TEST_F(GenerateTest, UnansweredDrainEndsStreamsWithInternal)
     EXPECT_EQ(last.error().code(), oe::ERROR_CODE_INTERNAL);
     EXPECT_EQ(mRuntime->getCounters().abortsEngineDead.load(), 1U);
 }
+
+INSTANTIATE_TEST_SUITE_P(Dispatch, GenerateTest, ::testing::Values(0U, 2U),
+    [](::testing::TestParamInfo<std::uint32_t> const& info)
+    { return info.param == 0 ? std::string("OnRecvThread") : "Threads" + std::to_string(info.param); });
 
 } // namespace

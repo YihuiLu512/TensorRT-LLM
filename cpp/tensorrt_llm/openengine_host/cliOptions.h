@@ -42,6 +42,7 @@ struct CliOptions
     std::string launcherEndpoint;        //!< --launcher-endpoint HOST:PORT, the launcher's private gRPC port.
     std::string templatePath;            //!< --template PATH, the request template bundle written by the launcher.
     int grpcThreads = 4;                 //!< --grpc-threads N.
+    std::uint32_t dispatchThreads = 2;   //!< --dispatch-threads N; 0: d1-ipc-recv dispatches every response itself.
     std::uint32_t maxInflight = 0;       //!< --max-inflight N; 0 means unlimited.
     bool coalesceOnBacklog = false;      //!< --coalesce-on-backlog.
     std::string diagOut;                 //!< --diag-out DIR.
