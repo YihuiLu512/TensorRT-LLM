@@ -501,7 +501,8 @@ TEST(SegTime, OfflineRecvCostPerMessage)
         GTEST_SKIP() << "D1_CORPUS_DIR not set";
     }
     std::string payload;
-    for (auto const& item : t::readManifest(corpus).at("items"))
+    auto const manifest = t::readManifest(corpus);
+    for (auto const& item : manifest.at("items"))
     {
         if (item.at("name") == "resp_batch_64")
         {
