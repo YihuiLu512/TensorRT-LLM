@@ -316,6 +316,25 @@ nlohmann::json buildInfo()
         {"page_size", ::sysconf(_SC_PAGESIZE)}};
 }
 
+namespace
+{
+
+//! [[lo, hi, count], ...] over GenerateCounters::tokensPerTokenMsg; hi is null for the open last bucket.
+nlohmann::json tokensPerTokenMsgJson(GenerateCounters const& g)
+{
+    nlohmann::json out = nlohmann::json::array();
+    auto const buckets = GenerateCounters::tokensPerTokenMsgBuckets();
+    for (std::size_t i = 0; i < buckets.size(); ++i)
+    {
+        auto const [lo, hi] = buckets[i];
+        out.push_back({lo, hi == 0 ? nlohmann::json(nullptr) : nlohmann::json(hi),
+            g.tokensPerTokenMsg[i].load(std::memory_order_relaxed)});
+    }
+    return out;
+}
+
+} // namespace
+
 nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc, ControlPlane const* control)
 {
     auto n = [](std::atomic<std::uint64_t> const& a) { return a.load(std::memory_order_relaxed); };
@@ -329,7 +348,9 @@ nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc
             {"late_responses", n(g.lateResponses)}, {"stalls", n(g.stalls)}, {"completed", n(g.completed)},
             {"engine_errors", n(g.engineErrors)}, {"cancels_sent", n(g.cancelsSent)},
             {"cancels_refused", n(g.cancelsRefused)}, {"cancel_timeouts", n(g.cancelTimeouts)},
-            {"max_queue_depth", n(g.maxQueueDepth)},
+            {"max_queue_depth", n(g.maxQueueDepth)}, {"max_queue_messages", n(g.maxQueueMessages)},
+            {"hs_token_msgs", n(g.hsTokenMsgs)}, {"hs_tokens", n(g.hsTokens)}, {"hs_events", n(g.hsEvents)},
+            {"coalesced", n(g.coalesced)}, {"tokens_per_token_msg", tokensPerTokenMsgJson(g)},
             {"aborts",
                 {{"client_cancel", n(g.abortsClientCancel)}, {"stall", n(g.abortsStall)},
                     {"queue_full", n(g.abortsQueueFull)}, {"engine_dead", n(g.abortsEngineDead)},
@@ -338,7 +359,7 @@ nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc
         auto const q = runtime->queueStats();
         j["queues"] = {{"in_flight", runtime->getTable().size()}, {"live_streams", runtime->liveStreams()},
             {"active_request_ids", runtime->getTable().activeRequestIds()}, {"outbound_queued", q.queued},
-            {"outbound_max_stream", q.maxQueued}, {"writing", q.writing},
+            {"outbound_max_stream", q.maxQueued}, {"outbound_queued_events", q.queuedEvents}, {"writing", q.writing},
             {"dispatch_queued_frames", q.dispatchQueuedFrames}};
         j["engine_dead"] = runtime->isEngineDead();
     }

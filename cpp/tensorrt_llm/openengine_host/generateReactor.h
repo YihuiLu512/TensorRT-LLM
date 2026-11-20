@@ -28,8 +28,11 @@
 //!     dispatched by one thread in lane order. onEngineDead() first waits for the dispatch threads to finish what the
 //!     lane delivered before it, then ends every stream.
 //!   - d1-dispatch-<k>: format, queue and (when the stream is idle) start the write of each item it is given.
+//!     With GenerateConfig::coalesce, a token event queued while the stream has a write in flight is folded into
+//!     the token event at the tail of its queue (coalesce.h); an idle stream still writes every event by itself.
 //!   - d1-watchdog: stall detection (a message not written for stallTimeout) and the cancel grace period.
 
+#include "tensorrt_llm/openengine_host/coalesce.h"
 #include "tensorrt_llm/openengine_host/formatter.h"
 #include "tensorrt_llm/openengine_host/requestBuilder.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
@@ -41,6 +44,7 @@
 #include <grpcpp/support/server_callback.h>
 #include <grpcpp/support/status.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -52,6 +56,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace grpc
@@ -82,7 +87,9 @@ struct RequestEncoder
 
 struct GenerateConfig
 {
-    std::size_t maxQueuedMessages = 4096;          //!< Per-stream outbound bound (front-end backlog gate value).
+    //! Per-stream outbound bound (front-end backlog gate value), in formatted events: a coalesced message counts
+    //! once per event it carries, so coalescing does not move the point where a slow reader is overloaded.
+    std::size_t maxQueuedMessages = 4096;
     std::chrono::milliseconds stallTimeout{30000}; //!< RESPONSE_STALL_TIMEOUT_SECONDS.
     std::chrono::milliseconds cancelGrace{5000};   //!< How long a cancelled request waits for its terminal response.
     std::chrono::milliseconds watchdogPeriod{0};   //!< 0: stallTimeout / 30, clamped to [5 ms, 1 s].
@@ -91,6 +98,10 @@ struct GenerateConfig
     std::uint32_t dispatchThreads = 0;
     //! Frames queued per dispatch thread before d1-ipc-recv waits (and the lane backs up to rank0).
     std::size_t dispatchQueueFrames = 64;
+    //! Fold token events queued behind an in-flight write into the queue's tail message (--coalesce-on-backlog).
+    bool coalesce = true;
+    //! Most tokens one coalesced TokenOutput carries (--coalesce-max-tokens); 1 never coalesces.
+    std::size_t coalesceMaxTokens = kDefaultCoalesceMaxTokens;
     //! Tests only (V-16 positive control): cancellations are counted as sent but never reach rank0.
     bool dropCancels = false;
 };
@@ -103,7 +114,11 @@ struct GenerateCounters
     std::atomic<std::uint64_t> hr{0};            //!< GenerationRequest frames submitted to rank0.
     std::atomic<std::uint64_t> hf{0};            //!< Result frames received (excluding the sentinel).
     std::atomic<std::uint64_t> hd{0};            //!< Response items decoded from the lane.
-    std::atomic<std::uint64_t> hs{0};            //!< GenerateResponse messages written to clients.
+    std::atomic<std::uint64_t> hs{0};            //!< GenerateResponse messages written to clients (gRPC writes).
+    std::atomic<std::uint64_t> hsTokenMsgs{0};   //!< TokenOutput messages written.
+    std::atomic<std::uint64_t> hsTokens{0};      //!< TokenInfo entries in the TokenOutput messages written.
+    std::atomic<std::uint64_t> hsEvents{0};      //!< Formatted events in the written messages.
+    std::atomic<std::uint64_t> coalesced{0};     //!< Events folded into a queued message.
     std::atomic<std::uint64_t> rejected{0};      //!< Calls failed before submission.
     std::atomic<std::uint64_t> submitFailed{0};  //!< IPC refused a request frame.
     std::atomic<std::uint64_t> decodeErrors{0};  //!< Items the host could not interpret (hostDecodeError).
@@ -119,10 +134,17 @@ struct GenerateCounters
     std::atomic<std::uint64_t> abortsHostError{0}; //!< Formatter errors and engine error items (abortEngine).
     std::atomic<std::uint64_t> cancelsSent{0};
     std::atomic<std::uint64_t> cancelsRefused{0};
-    std::atomic<std::uint64_t> cancelTimeouts{0}; //!< Cancelled requests dropped after cancelGrace.
-    std::atomic<std::uint64_t> completed{0};      //!< Streams whose engine request ended normally (final result).
-    std::atomic<std::uint64_t> engineErrors{0};   //!< Streams ended by an engine error or a formatting error.
-    std::atomic<std::uint64_t> maxQueueDepth{0};  //!< Largest per-stream outbound queue seen.
+    std::atomic<std::uint64_t> cancelTimeouts{0};   //!< Cancelled requests dropped after cancelGrace.
+    std::atomic<std::uint64_t> completed{0};        //!< Streams whose engine request ended normally (final result).
+    std::atomic<std::uint64_t> engineErrors{0};     //!< Streams ended by an engine error or a formatting error.
+    std::atomic<std::uint64_t> maxQueueDepth{0};    //!< Largest per-stream outbound queue seen, in events.
+    std::atomic<std::uint64_t> maxQueueMessages{0}; //!< Largest per-stream outbound queue seen, in messages.
+    //! Written TokenOutput messages by token count: [1], [2], ..., [8], [9, 16], [17, 32], [33, 64], [65, inf).
+    std::array<std::atomic<std::uint64_t>, 12> tokensPerTokenMsg{};
+
+    //! Bucket bounds of tokensPerTokenMsg: {lo, hi}, hi 0 for the open last bucket.
+    [[nodiscard]] static std::array<std::pair<std::uint32_t, std::uint32_t>, 12> tokensPerTokenMsgBuckets() noexcept;
+    [[nodiscard]] static std::size_t tokensPerTokenMsgBucket(std::size_t tokens) noexcept;
 };
 
 class GenerateRuntime
@@ -177,6 +199,7 @@ public:
     struct QueueStats
     {
         std::size_t queued = 0;               //!< Messages formatted but not yet written, over all streams.
+        std::size_t queuedEvents = 0;         //!< The events those messages carry.
         std::size_t maxQueued = 0;            //!< Largest single-stream queue.
         std::size_t writing = 0;              //!< Streams with a write in flight.
         std::size_t dispatchQueuedFrames = 0; //!< Frames waiting for a dispatch thread, over all of them.

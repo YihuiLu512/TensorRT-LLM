@@ -106,6 +106,8 @@ oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
     oeh::GenerateConfig c;
     c.maxInflight = o.maxInflight;
     c.dispatchThreads = o.dispatchThreads;
+    c.coalesce = o.coalesceOnBacklog;
+    c.coalesceMaxTokens = o.coalesceMaxTokens;
     if (char const* v = std::getenv("TLLM_D1_STALL_TIMEOUT_MS"); v != nullptr && *v != '\0')
     {
         c.stallTimeout = std::chrono::milliseconds{std::stoll(v)};
@@ -159,7 +161,9 @@ void logCounters(oeh::IpcCounters const& c, oeh::GenerateCounters const& g)
             {"aborts_control", n(g.abortsControl)}, {"cancels_sent", n(g.cancelsSent)},
             {"cancel_timeouts", n(g.cancelTimeouts)}, {"late_responses", n(g.lateResponses)},
             {"unroutable", n(g.unroutable)}, {"decode_errors", n(g.decodeErrors)},
-            {"max_queue_depth", n(g.maxQueueDepth)}});
+            {"max_queue_depth", n(g.maxQueueDepth)}, {"max_queue_messages", n(g.maxQueueMessages)},
+            {"hs_token_msgs", n(g.hsTokenMsgs)}, {"hs_tokens", n(g.hsTokens)}, {"hs_events", n(g.hsEvents)},
+            {"coalesced", n(g.coalesced)}});
 }
 
 nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, int port,
@@ -187,9 +191,9 @@ nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, in
         {"frontend_id", a.frontendId}, {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint},
         {"template", o.templatePath}, {"template_model", templateModel}, {"grpc_threads", o.grpcThreads},
         {"dispatch_threads", o.dispatchThreads}, {"max_inflight", o.maxInflight},
-        {"coalesce_on_backlog", o.coalesceOnBacklog}, {"inject", injectJson}, {"segtime", oeh::segTimeEnabled()},
-        {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"},
-        {"threads", threads}};
+        {"coalesce_on_backlog", o.coalesceOnBacklog}, {"coalesce_max_tokens", o.coalesceMaxTokens},
+        {"inject", injectJson}, {"segtime", oeh::segTimeEnabled()}, {"control", control.describe()},
+        {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"}, {"threads", threads}};
 }
 
 } // namespace
@@ -271,7 +275,8 @@ int main(int argc, char** argv)
             {"template", opts.templatePath}, {"grpc_threads", std::to_string(opts.grpcThreads)},
             {"dispatch_threads", std::to_string(opts.dispatchThreads)},
             {"max_inflight", std::to_string(opts.maxInflight)},
-            {"coalesce_on_backlog", opts.coalesceOnBacklog ? "true" : "false"}, {"diag_out", opts.diagOut}});
+            {"coalesce_on_backlog", opts.coalesceOnBacklog ? "true" : "false"},
+            {"coalesce_max_tokens", std::to_string(opts.coalesceMaxTokens)}, {"diag_out", opts.diagOut}});
 
     std::atomic<bool> launcherGone{false};
     int exitCode = 0;

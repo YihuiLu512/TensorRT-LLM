@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 #include <zmq.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +47,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 namespace
@@ -67,13 +69,19 @@ struct StreamResult
     grpc::Status status;
 };
 
-//! Every test runs with dispatch on d1-ipc-recv (parameter 0) and with two d1-dispatch threads (parameter 2).
-class GenerateTest : public ::testing::TestWithParam<std::uint32_t>
+void expectNormalStream(
+    StreamResult const& r, std::uint32_t maxTokens, std::uint32_t base, std::uint32_t perStep = 1, std::size_t cap = 0);
+
+//! Every test runs with dispatch on d1-ipc-recv (0) and with two d1-dispatch threads (2), each with backlog
+//! coalescing off and on.
+class GenerateTest : public ::testing::TestWithParam<std::tuple<std::uint32_t, bool>>
 {
 protected:
     void start(GenerateConfig config = {}, std::chrono::microseconds tick = 1000us)
     {
-        config.dispatchThreads = GetParam();
+        config.dispatchThreads = std::get<0>(GetParam());
+        config.coalesce = std::get<1>(GetParam());
+        mConfig = config;
         char dirTemplate[] = "/tmp/d1w6-XXXXXX";
         ASSERT_NE(::mkdtemp(dirTemplate), nullptr);
         mDir = dirTemplate;
@@ -143,6 +151,17 @@ protected:
         return r;
     }
 
+    [[nodiscard]] bool coalesceOn() const
+    {
+        return std::get<1>(GetParam());
+    }
+
+    //! expectNormalStream with this test's coalescing (when on, messages may carry up to the cap of tokens).
+    void expectNormal(StreamResult const& r, std::uint32_t maxTokens, std::uint32_t base, std::uint32_t perStep = 1)
+    {
+        expectNormalStream(r, maxTokens, base, perStep, coalesceOn() ? mConfig.coalesceMaxTokens : 0);
+    }
+
     template <typename Pred>
     bool waitFor(Pred pred, std::chrono::milliseconds timeout = 5000ms)
     {
@@ -159,6 +178,7 @@ protected:
     }
 
     std::string mDir;
+    GenerateConfig mConfig;
     AttachConfig mAttach;
     std::unique_ptr<GenerateRuntime> mRuntime;
     std::unique_ptr<IpcChannel> mIpc;
@@ -169,18 +189,32 @@ protected:
     std::unique_ptr<oe::Inference::Stub> mStub;
 };
 
-//! Token ids, finish reason and usage of one stream, checked against the fake engine's deterministic plan.
-void expectNormalStream(StreamResult const& r, std::uint32_t maxTokens, std::uint32_t base, std::uint32_t perStep = 1)
+//! Token ids, finish reason and usage of one stream, checked against the fake engine's deterministic plan. cap 0:
+//! one message per step (no coalescing); otherwise adjacent steps may share a message of at most cap tokens.
+void expectNormalStream(
+    StreamResult const& r, std::uint32_t maxTokens, std::uint32_t base, std::uint32_t perStep, std::size_t cap)
 {
     ASSERT_TRUE(r.status.ok()) << r.status.error_message();
     std::uint32_t const steps = (maxTokens + perStep - 1) / perStep;
-    ASSERT_EQ(r.messages.size(), steps + 1); // E-08: the last step is a token event and a separate finished event
+    if (cap == 0)
+    {
+        ASSERT_EQ(r.messages.size(), steps + 1); // E-08: the last step is a token event and a separate finished event
+    }
+    else
+    {
+        ASSERT_GE(r.messages.size(), 2U); // the finished event is never coalesced
+        ASSERT_LE(r.messages.size(), steps + 1);
+    }
     std::uint32_t expect = base;
-    for (std::uint32_t i = 0; i < steps; ++i)
+    for (std::size_t i = 0; i + 1 < r.messages.size(); ++i)
     {
         auto const& m = r.messages[i];
         ASSERT_TRUE(m.has_token()) << m.ShortDebugString();
         EXPECT_FALSE(m.has_usage());
+        if (cap != 0)
+        {
+            EXPECT_LE(static_cast<std::size_t>(m.token().tokens_size()), std::max<std::size_t>(cap, perStep));
+        }
         for (auto const& tok : m.token().tokens())
         {
             EXPECT_EQ(tok.token_id(), expect++);
@@ -201,10 +235,10 @@ TEST_P(GenerateTest, StreamsWithMaxTokens)
     for (std::uint32_t maxTokens : {1U, 33U, 128U})
     {
         SCOPED_TRACE(maxTokens);
-        expectNormalStream(generate(makeRequest("m" + std::to_string(maxTokens), maxTokens, 1000)), maxTokens, 1000);
+        expectNormal(generate(makeRequest("m" + std::to_string(maxTokens), maxTokens, 1000)), maxTokens, 1000);
     }
     // Several tokens per step: same accounting.
-    expectNormalStream(generate(makeRequest("multi", 33, 500, Mode::kNormal, 4)), 33, 500, 4);
+    expectNormal(generate(makeRequest("multi", 33, 500, Mode::kNormal, 4)), 33, 500, 4);
 }
 
 TEST_P(GenerateTest, ConcurrentStreamsDoNotMix)
@@ -229,11 +263,13 @@ TEST_P(GenerateTest, ConcurrentStreamsDoNotMix)
         c.join();
     }
     std::uint64_t messages = 0;
+    std::uint64_t tokens = 0;
     for (int i = 0; i < kStreams; ++i)
     {
         SCOPED_TRACE(i);
-        expectNormalStream(results[i], 1 + (i * 37) % 128, 10000U * (i + 1));
+        expectNormal(results[i], 1 + (i * 37) % 128, 10000U * (i + 1));
         messages += results[i].messages.size();
+        tokens += 1 + (i * 37) % 128;
     }
     auto const& c = mRuntime->getCounters();
     EXPECT_TRUE(waitFor([&] { return mRuntime->liveStreams() == 0; }));
@@ -242,6 +278,8 @@ TEST_P(GenerateTest, ConcurrentStreamsDoNotMix)
     EXPECT_EQ(mRank0->requests(), c.hr.load());
     EXPECT_EQ(c.hd.load(), mRank0->itemsSent());
     EXPECT_EQ(c.hs.load(), messages);
+    EXPECT_EQ(c.hsTokens.load(), tokens); // what the clients read, in tokens, coalesced or not
+    EXPECT_EQ(c.hsTokenMsgs.load(), messages - kStreams);
     EXPECT_EQ(c.completed.load(), static_cast<std::uint64_t>(kStreams));
     EXPECT_EQ(mRuntime->getTable().size(), 0U);
     EXPECT_EQ(mRuntime->getTable().activeRequestIds(), 0U);
@@ -267,15 +305,25 @@ TEST_P(GenerateTest, RejectionsBeforeSubmission)
     EXPECT_EQ(dup.status.error_code(), grpc::StatusCode::ALREADY_EXISTS);
     EXPECT_EQ(dup.status.error_message(), "request_id 'dup' is already active");
     std::size_t n = 1;
+    std::size_t tokens = static_cast<std::size_t>(first.token().tokens_size());
     oe::GenerateResponse m;
     while (reader->Read(&m))
     {
         ++n;
+        tokens += m.has_token() ? static_cast<std::size_t>(m.token().tokens_size()) : 0;
     }
     EXPECT_TRUE(reader->Finish().ok());
-    EXPECT_EQ(n, 401U);
+    EXPECT_EQ(tokens, 400U);
+    if (coalesceOn())
+    {
+        EXPECT_LE(n, 401U);
+    }
+    else
+    {
+        EXPECT_EQ(n, 401U);
+    }
     EXPECT_TRUE(waitFor([&] { return mRuntime->getTable().activeRequestIds() == 0; }));
-    expectNormalStream(generate(makeRequest("dup", 4, 1)), 4, 1); // the id is free again
+    expectNormal(generate(makeRequest("dup", 4, 1)), 4, 1); // the id is free again
     EXPECT_EQ(mRuntime->getCounters().rejected.load(), 3U);
 }
 
@@ -301,7 +349,7 @@ TEST_P(GenerateTest, ClientCancelSendsCancellingRequest)
     EXPECT_TRUE(waitFor([&] { return mRuntime->getTable().size() == 0; }, 2000ms));
     EXPECT_EQ(mRuntime->getCounters().abortsClientCancel.load(), 1U);
     EXPECT_EQ(mRuntime->getCounters().cancelTimeouts.load(), 0U);
-    expectNormalStream(generate(makeRequest("cancel-me", 2, 7)), 2, 7); // request id released
+    expectNormal(generate(makeRequest("cancel-me", 2, 7)), 2, 7); // request id released
 }
 
 TEST_P(GenerateTest, CancelGracePeriodDropsSilentRequests)
@@ -381,7 +429,7 @@ TEST_P(GenerateTest, SlowReaderWatchdog)
     EXPECT_TRUE(waitFor([&] { return mRank0->cancels().count(*clientId) == 1; }));
     // The id is released at once (E-10), and other streams keep working while the slow one is stuck.
     EXPECT_FALSE(mRuntime->getTable().findRequestId("slow").has_value());
-    expectNormalStream(generate(makeRequest("fast", 33, 9)), 33, 9);
+    expectNormal(generate(makeRequest("fast", 33, 9)), 33, 9);
 
     std::vector<oe::GenerateResponse> rest;
     while (reader->Read(&m))
@@ -502,8 +550,234 @@ TEST_P(GenerateTest, UnansweredDrainEndsStreamsWithInternal)
     EXPECT_EQ(mRuntime->getCounters().abortsEngineDead.load(), 1U);
 }
 
-INSTANTIATE_TEST_SUITE_P(Dispatch, GenerateTest, ::testing::Values(0U, 2U),
-    [](::testing::TestParamInfo<std::uint32_t> const& info)
-    { return info.param == 0 ? std::string("OnRecvThread") : "Threads" + std::to_string(info.param); });
+//! Reads a stream to its end after the first message (already read into `first`).
+StreamResult readRest(grpc::ClientReader<oe::GenerateResponse>& reader, oe::GenerateResponse const& first)
+{
+    StreamResult r;
+    r.messages.push_back(first);
+    oe::GenerateResponse m;
+    while (reader.Read(&m))
+    {
+        r.messages.push_back(m);
+    }
+    r.status = reader.Finish();
+    return r;
+}
+
+std::size_t tokenCount(StreamResult const& r)
+{
+    std::size_t n = 0;
+    for (auto const& m : r.messages)
+    {
+        n += m.has_token() ? static_cast<std::size_t>(m.token().tokens_size()) : 0;
+    }
+    return n;
+}
+
+//! A client that stops reading while the engine streams 2000 tokens: the writes block on flow control and the
+//! events queue up. Coalescing on: they are folded into fewer messages; off: one message per event. Either way
+//! the client gets every token in order and the counters reconcile.
+TEST_P(GenerateTest, BacklogIsCoalesced)
+{
+    GenerateConfig config;
+    config.stallTimeout = 60000ms;
+    config.maxQueuedMessages = 1000000;
+    configureSegTime(true); // the coalesce segment counts every folded event
+    start(config);
+    constexpr std::uint32_t kTokens = 2000;
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("backlog", kTokens, 1));
+    oe::GenerateResponse first;
+    ASSERT_TRUE(reader->Read(&first));
+    auto const& c = mRuntime->getCounters();
+    ASSERT_TRUE(waitFor([&] { return c.completed.load() == 1; }, 30000ms)); // every event is formatted and queued
+    auto const r = readRest(*reader, first);
+    expectNormal(r, kTokens, 1);
+    EXPECT_TRUE(waitFor([&] { return mRuntime->liveStreams() == 0; }));
+    EXPECT_EQ(c.hs.load(), r.messages.size());
+    EXPECT_EQ(c.hsTokens.load(), kTokens);
+    EXPECT_EQ(c.hsTokenMsgs.load(), r.messages.size() - 1);
+    EXPECT_EQ(c.hsEvents.load(), kTokens + 1U); // one event per step, plus the finished event
+    std::uint64_t histogram = 0;
+    for (auto const& b : c.tokensPerTokenMsg)
+    {
+        histogram += b.load();
+    }
+    EXPECT_EQ(histogram, c.hsTokenMsgs.load());
+    if (coalesceOn())
+    {
+        EXPECT_GT(c.coalesced.load(), 0U);
+        EXPECT_LT(r.messages.size(), kTokens + 1U);
+        EXPECT_EQ(c.hsEvents.load(), c.hs.load() + c.coalesced.load());
+        EXPECT_LT(c.maxQueueMessages.load(), c.maxQueueDepth.load());
+    }
+    else
+    {
+        EXPECT_EQ(c.coalesced.load(), 0U);
+        EXPECT_EQ(c.hsEvents.load(), c.hs.load());
+        EXPECT_EQ(c.hsTokens.load(), c.hsTokenMsgs.load());
+        EXPECT_EQ(c.maxQueueMessages.load(), c.maxQueueDepth.load());
+        EXPECT_EQ(c.tokensPerTokenMsg[0].load(), c.hsTokenMsgs.load());
+    }
+    auto const report = segTimeReport();
+    auto const& segments = report["segments"];
+    std::uint64_t const folds = segments.contains("coalesce") ? segments["coalesce"]["n"].get<std::uint64_t>() : 0;
+    configureSegTime(false);
+    EXPECT_EQ(folds, c.coalesced.load());
+    std::printf("backlog: %zu messages for %u tokens, coalesced %llu, max queue %llu events / %llu messages\n",
+        r.messages.size(), kTokens, static_cast<unsigned long long>(c.coalesced.load()),
+        static_cast<unsigned long long>(c.maxQueueDepth.load()),
+        static_cast<unsigned long long>(c.maxQueueMessages.load()));
+}
+
+//! with a cap of 3 tokens a backlog is folded into messages of at most 3 tokens, and the cap is reached.
+TEST_P(GenerateTest, CoalescingRespectsTheCap)
+{
+    GenerateConfig config;
+    config.stallTimeout = 60000ms;
+    config.maxQueuedMessages = 1000000;
+    config.coalesceMaxTokens = 3;
+    start(config);
+    constexpr std::uint32_t kTokens = 2000;
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("cap", kTokens, 1));
+    oe::GenerateResponse first;
+    ASSERT_TRUE(reader->Read(&first));
+    ASSERT_TRUE(waitFor([&] { return mRuntime->getCounters().completed.load() == 1; }, 30000ms));
+    auto const r = readRest(*reader, first);
+    expectNormal(r, kTokens, 1);
+    std::size_t atCap = 0;
+    for (std::size_t i = 0; i + 1 < r.messages.size(); ++i)
+    {
+        EXPECT_LE(r.messages[i].token().tokens_size(), 3);
+        atCap += r.messages[i].token().tokens_size() == 3 ? 1 : 0;
+    }
+    EXPECT_EQ(atCap > 0, coalesceOn());
+}
+
+//! a client that reads at once, with 20 ms between engine steps, gets one message per step even with
+//! coalescing on: an idle stream writes every event by itself.
+TEST_P(GenerateTest, IdleStreamIsNotCoalesced)
+{
+    start({}, 20000us);
+    expectNormalStream(generate(makeRequest("idle", 20, 5)), 20, 5); // exactly one message per step
+    EXPECT_EQ(mRuntime->getCounters().coalesced.load(), 0U);
+}
+
+//! the queue bound counts events, so a slow reader is overloaded after the same number of queued events
+//! whether they were coalesced or not.
+TEST_P(GenerateTest, QueueBoundCountsEvents)
+{
+    GenerateConfig config;
+    config.stallTimeout = 60000ms;
+    config.maxQueuedMessages = 8;
+    start(config);
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("bound", 50000000, 1));
+    oe::GenerateResponse first;
+    ASSERT_TRUE(reader->Read(&first));
+    auto const& c = mRuntime->getCounters();
+    ASSERT_TRUE(waitFor([&] { return c.abortsQueueFull.load() == 1; }, 20000ms));
+    auto const r = readRest(*reader, first);
+    EXPECT_TRUE(r.status.ok());
+    ASSERT_TRUE(r.messages.back().has_error());
+    EXPECT_EQ(r.messages.back().error().code(), oe::ERROR_CODE_OVERLOADED);
+    EXPECT_EQ(c.maxQueueDepth.load(), 8U);
+    EXPECT_EQ(c.abortsQueueFull.load(), 1U);
+    EXPECT_EQ(c.stalls.load(), 0U);
+    // The tokens before the error are the first ones of the plan, in order, with no gap.
+    std::uint32_t expect = 1;
+    for (std::size_t i = 0; i + 1 < r.messages.size(); ++i)
+    {
+        ASSERT_TRUE(r.messages[i].has_token());
+        for (auto const& t : r.messages[i].token().tokens())
+        {
+            EXPECT_EQ(t.token_id(), expect++);
+        }
+    }
+    if (coalesceOn())
+    {
+        EXPECT_LT(c.maxQueueMessages.load(), 8U);
+    }
+    else
+    {
+        EXPECT_EQ(c.maxQueueMessages.load(), 8U);
+    }
+}
+
+//! a client cancelling with a coalesced backlog queued: the engine request is cancelled, the stream ends
+//! CANCELLED, and the engine's late responses are dropped.
+TEST_P(GenerateTest, CancelWithBacklog)
+{
+    GenerateConfig config;
+    config.stallTimeout = 60000ms;
+    config.maxQueuedMessages = 1000000;
+    start(config);
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("cxl", 1000000, 1));
+    oe::GenerateResponse m;
+    ASSERT_TRUE(reader->Read(&m));
+    auto const clientId = mRuntime->getTable().findRequestId("cxl");
+    ASSERT_TRUE(clientId.has_value());
+    auto const& c = mRuntime->getCounters();
+    ASSERT_TRUE(waitFor([&] { return mRuntime->queueStats().queuedEvents >= 64; }, 20000ms));
+    if (coalesceOn())
+    {
+        EXPECT_GT(c.coalesced.load(), 0U);
+    }
+    ctx.TryCancel();
+    while (reader->Read(&m))
+    {
+    }
+    EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_TRUE(waitFor([&] { return mRank0->cancels().count(*clientId) == 1; }));
+    EXPECT_TRUE(waitFor([&] { return mRuntime->getTable().size() == 0; }, 2000ms));
+    EXPECT_EQ(c.abortsClientCancel.load(), 1U);
+    EXPECT_EQ(mRuntime->queueStats().queuedEvents, 0U);
+    expectNormal(generate(makeRequest("cxl", 2, 7)), 2, 7);
+}
+
+//! the lane sentinel with a backlog queued: the queued tokens are written first, in order, then the
+//! INTERNAL error as a message of its own.
+TEST_P(GenerateTest, EngineDeathWithBacklog)
+{
+    GenerateConfig config;
+    config.stallTimeout = 60000ms;
+    config.maxQueuedMessages = 1000000;
+    start(config);
+    grpc::ClientContext ctx;
+    auto reader = mStub->Generate(&ctx, makeRequest("dead", 1000000, 1));
+    oe::GenerateResponse first;
+    ASSERT_TRUE(reader->Read(&first));
+    ASSERT_TRUE(waitFor([&] { return mRuntime->queueStats().queuedEvents >= 64; }, 20000ms));
+    mRank0->sendSentinel();
+    ASSERT_TRUE(waitFor([&] { return mRuntime->isEngineDead(); }));
+    auto const r = readRest(*reader, first);
+    EXPECT_TRUE(r.status.ok());
+    ASSERT_GE(r.messages.size(), 2U);
+    auto const& last = r.messages.back();
+    ASSERT_TRUE(last.has_error());
+    EXPECT_FALSE(last.has_token());
+    EXPECT_EQ(last.error().code(), oe::ERROR_CODE_INTERNAL);
+    EXPECT_EQ(last.usage().completion_tokens(), tokenCount(r));
+    std::uint32_t expect = 1;
+    for (std::size_t i = 0; i + 1 < r.messages.size(); ++i)
+    {
+        ASSERT_TRUE(r.messages[i].has_token());
+        for (auto const& t : r.messages[i].token().tokens())
+        {
+            EXPECT_EQ(t.token_id(), expect++);
+        }
+    }
+    EXPECT_GE(tokenCount(r), 64U);
+}
+
+INSTANTIATE_TEST_SUITE_P(Dispatch, GenerateTest, ::testing::Combine(::testing::Values(0U, 2U), ::testing::Bool()),
+    [](::testing::TestParamInfo<std::tuple<std::uint32_t, bool>> const& info)
+    {
+        auto const threads = std::get<0>(info.param);
+        return (threads == 0 ? std::string("OnRecvThread") : "Threads" + std::to_string(threads))
+            + (std::get<1>(info.param) ? "Coalesce" : "NoCoalesce");
+    });
 
 } // namespace

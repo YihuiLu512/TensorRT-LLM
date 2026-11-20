@@ -59,6 +59,7 @@ if(TARGET oehost_host)
   endfunction()
 
   oehost_host_test(oehostResponseDecoderTest responseDecoderTest.cpp)
+  oehost_host_test(oehostCoalesceTest coalesceTest.cpp)
   oehost_host_test(oehostFormatterTest formatterTest.cpp)
   oehost_host_test(oehostStreamTableTest streamTableTest.cpp)
   oehost_host_test(oehostGenerateReactorTest generateReactorTest.cpp)

@@ -221,7 +221,8 @@ TEST_F(DiagTest, JsonlHasEveryFieldAndReconcilesWithTheClient)
     }
     for (char const* key : {"received", "accepted", "hr", "hf", "hd", "hs", "rejected", "submit_failed",
              "decode_errors", "unroutable", "late_responses", "stalls", "completed", "engine_errors", "cancels_sent",
-             "cancels_refused", "cancel_timeouts", "max_queue_depth", "aborts"})
+             "cancels_refused", "cancel_timeouts", "max_queue_depth", "aborts", "hs_token_msgs", "hs_tokens",
+             "hs_events", "coalesced", "max_queue_messages", "tokens_per_token_msg"})
     {
         EXPECT_TRUE(last["counters"].contains(key)) << key;
     }
@@ -230,7 +231,7 @@ TEST_F(DiagTest, JsonlHasEveryFieldAndReconcilesWithTheClient)
         EXPECT_TRUE(last["counters"]["aborts"].contains(key)) << key;
     }
     for (char const* key : {"in_flight", "live_streams", "active_request_ids", "outbound_queued", "outbound_max_stream",
-             "writing", "send_queue_depth"})
+             "outbound_queued_events", "writing", "send_queue_depth"})
     {
         EXPECT_TRUE(last["queues"].contains(key)) << key;
     }
@@ -246,6 +247,14 @@ TEST_F(DiagTest, JsonlHasEveryFieldAndReconcilesWithTheClient)
     EXPECT_EQ(c["hr"].get<std::uint64_t>(), host.rank0->requests());
     EXPECT_EQ(c["hd"].get<std::uint64_t>(), host.rank0->itemsSent());
     EXPECT_EQ(c["hs"].get<std::uint64_t>(), messages);
+    EXPECT_EQ(c["tokens_per_token_msg"].size(), 12U);
+    std::uint64_t histogram = 0;
+    for (auto const& bucket : c["tokens_per_token_msg"])
+    {
+        histogram += bucket[2].get<std::uint64_t>();
+    }
+    EXPECT_EQ(histogram, c["hs_token_msgs"].get<std::uint64_t>());
+    EXPECT_EQ(c["hs"].get<std::uint64_t>() - c["hs_token_msgs"].get<std::uint64_t>(), 16U); // one finished each
     EXPECT_EQ(c["completed"].get<std::uint64_t>(), 16U);
     EXPECT_EQ(last["ipc"]["requests_submitted"].get<std::uint64_t>(), 16U);
     EXPECT_EQ(last["queues"]["in_flight"].get<std::uint64_t>(), 0U);

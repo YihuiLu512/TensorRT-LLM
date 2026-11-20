@@ -108,6 +108,19 @@ CliOptions parseCli(std::vector<std::string> const& args)
             noValue();
             o.coalesceOnBacklog = true;
         }
+        else if (name == "--no-coalesce-on-backlog")
+        {
+            noValue();
+            o.coalesceOnBacklog = false;
+        }
+        else if (name == "--coalesce-max-tokens")
+        {
+            o.coalesceMaxTokens = static_cast<std::size_t>(parseNumber(name, takeValue(), kMaxCoalesceMaxTokens));
+            if (o.coalesceMaxTokens == 0)
+            {
+                throw CliError("--coalesce-max-tokens must be at least 1");
+            }
+        }
         else if (name == "--diag-out")
         {
             o.diagOut = takeValue();
@@ -149,7 +162,8 @@ std::string cliUsage()
 {
     return "usage: trtllm-openengine-host --listen HOST:PORT [--launcher-endpoint HOST:PORT] [--template PATH]\n"
            "         [--grpc-threads N (4)] [--dispatch-threads N (2; 0 = on d1-ipc-recv)]\n"
-           "         [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog]\n"
+           "         [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog (default) | --no-coalesce-on-backlog]\n"
+           "         [--coalesce-max-tokens N (64)]\n"
            "         [--diag-out DIR] [--segtime] [--log-level error|warning|info|debug (info)]\n"
            "Attach information is read from TLLM_EXECUTOR_ATTACH_INFO and TLLM_EXECUTOR_FRONTEND_ID; READY is\n"
            "written to the pipe in TLLM_FRONTEND_READY_FD.\n";

@@ -35,7 +35,8 @@ namespace tensorrt_llm::oehost
 
 //! Segments. kPoll .. kDecode: d1-ipc-recv, once per result frame. kAllowScan .. kStartWriteRecv: d1-ipc-recv, once
 //! per response element / item (kDispatch .. kStartWriteRecv run on d1-dispatch-<k> when dispatch threads are on).
-//! kWriteDone, kStartWriteGrpc: gRPC callback threads. kDispatchWait: d1-ipc-recv, per wait.
+//! kWriteDone, kStartWriteGrpc: gRPC callback threads. kDispatchWait: d1-ipc-recv, per wait. kCoalesce: the thread
+//! that dispatches, per folded event.
 enum class Seg : std::size_t
 {
     kPoll = 0,       //!< zmq::poll (includes the wait for a frame).
@@ -57,6 +58,7 @@ enum class Seg : std::size_t
     kWriteDone,      //!< GenerateRuntime::onWriteDone.
     kStartWriteGrpc, //!< StreamSink::startWrite from onWriteDone.
     kDispatchWait,   //!< d1-ipc-recv waiting for room in a full dispatch queue.
+    kCoalesce,       //!< folding one token event into the stream's queued tail message (only when it is folded).
     kCalibrate,      //!< Scopes timed by the overhead calibration only.
     kCount
 };

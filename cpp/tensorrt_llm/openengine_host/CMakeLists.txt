@@ -104,6 +104,7 @@ if(OEHOST_BUILD_HOST)
   add_library(
     oehost_host STATIC
     cliOptions.cpp
+    coalesce.cpp
     control.cpp
     diag.cpp
     formatter.cpp

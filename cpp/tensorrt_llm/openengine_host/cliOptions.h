@@ -20,8 +20,10 @@
 //! Command line of trtllm-openengine-host. Attach information is never taken from the command line; it comes
 //! from TLLM_EXECUTOR_ATTACH_INFO (attach.h).
 
+#include "tensorrt_llm/openengine_host/coalesce.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -38,14 +40,15 @@ public:
 
 struct CliOptions
 {
-    std::string listen;                  //!< --listen HOST:PORT, the external gRPC endpoint (port 0 picks a free port).
-    std::string launcherEndpoint;        //!< --launcher-endpoint HOST:PORT, the launcher's private gRPC port.
-    std::string templatePath;            //!< --template PATH, the request template bundle written by the launcher.
-    int grpcThreads = 4;                 //!< --grpc-threads N.
-    std::uint32_t dispatchThreads = 2;   //!< --dispatch-threads N; 0: d1-ipc-recv dispatches every response itself.
-    std::uint32_t maxInflight = 0;       //!< --max-inflight N; 0 means unlimited.
-    bool coalesceOnBacklog = false;      //!< --coalesce-on-backlog.
-    std::string diagOut;                 //!< --diag-out DIR.
+    std::string listen;                //!< --listen HOST:PORT, the external gRPC endpoint (port 0 picks a free port).
+    std::string launcherEndpoint;      //!< --launcher-endpoint HOST:PORT, the launcher's private gRPC port.
+    std::string templatePath;          //!< --template PATH, the request template bundle written by the launcher.
+    int grpcThreads = 4;               //!< --grpc-threads N.
+    std::uint32_t dispatchThreads = 2; //!< --dispatch-threads N; 0: d1-ipc-recv dispatches every response itself.
+    std::uint32_t maxInflight = 0;     //!< --max-inflight N; 0 means unlimited.
+    bool coalesceOnBacklog = true;     //!< --coalesce-on-backlog (default) / --no-coalesce-on-backlog.
+    std::size_t coalesceMaxTokens = kDefaultCoalesceMaxTokens; //!< --coalesce-max-tokens N (1 .. 65536).
+    std::string diagOut;                                       //!< --diag-out DIR.
     bool segTime = false;                //!< --segtime: segment timers on (also TLLM_D1_SEGTIME=1).
     LogLevel logLevel = LogLevel::kInfo; //!< --log-level error|warning|info|debug.
     bool help = false;                   //!< --help.

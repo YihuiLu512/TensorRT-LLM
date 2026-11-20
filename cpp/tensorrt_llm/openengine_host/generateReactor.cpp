@@ -125,6 +125,28 @@ std::chrono::milliseconds watchdogPeriod(GenerateConfig const& c)
 
 } // namespace
 
+std::array<std::pair<std::uint32_t, std::uint32_t>, 12> GenerateCounters::tokensPerTokenMsgBuckets() noexcept
+{
+    return {{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {7, 7}, {8, 8}, {9, 16}, {17, 32}, {33, 64}, {65, 0}}};
+}
+
+std::size_t GenerateCounters::tokensPerTokenMsgBucket(std::size_t tokens) noexcept
+{
+    if (tokens <= 8)
+    {
+        return tokens == 0 ? 0 : tokens - 1;
+    }
+    if (tokens <= 16)
+    {
+        return 8;
+    }
+    if (tokens <= 32)
+    {
+        return 9;
+    }
+    return tokens <= 64 ? 10 : 11;
+}
+
 GenerateRuntime::GenerateRuntime(RequestEncoder encoder, ResponseDecoder decoder, Submit submit, GenerateConfig config)
     : mEncoder(std::move(encoder))
     , mDecoder(std::move(decoder))
@@ -495,15 +517,36 @@ void GenerateRuntime::dispatch(ResponseItem const& item)
 
 bool GenerateRuntime::enqueueLocked(StreamState& s, OutboundMessage msg)
 {
-    if (s.queue.size() >= mConfig.maxQueuedMessages)
+    if (s.queuedEvents >= mConfig.maxQueuedMessages)
     {
         return false;
     }
-    s.queue.push_back(std::move(msg));
-    if (s.queue.size() > s.maxDepth)
+    s.queuedEvents += msg.events;
+    // Only behind a write in flight, and only into the tail: s.current (being written) is never touched, and a
+    // folded event goes out with the tail, no later than it would have on its own.
+    if (mConfig.coalesce && s.writing && !s.queue.empty() && !s.queue.back().terminal
+        && canCoalesce(s.queue.back().message, msg.message, mConfig.coalesceMaxTokens))
     {
-        s.maxDepth = s.queue.size();
+        SegScope coalesceScope(Seg::kCoalesce);
+        auto& tail = s.queue.back();
+        coalesceInto(tail.message, msg.message);
+        tail.events += msg.events;
+        tail.usage = msg.usage;
+        mCounters.coalesced.fetch_add(msg.events, std::memory_order_relaxed);
+    }
+    else
+    {
+        s.queue.push_back(std::move(msg));
+    }
+    if (s.queuedEvents > s.maxDepth)
+    {
+        s.maxDepth = s.queuedEvents;
         raiseMax(mCounters.maxQueueDepth, s.maxDepth);
+    }
+    if (s.queue.size() > s.maxDepthMessages)
+    {
+        s.maxDepthMessages = s.queue.size();
+        raiseMax(mCounters.maxQueueMessages, s.maxDepthMessages);
     }
     return true;
 }
@@ -516,6 +559,7 @@ void GenerateRuntime::pumpLocked(StreamState& s, Seg startWriteSeg)
     }
     s.current = std::move(s.queue.front());
     s.queue.pop_front();
+    s.queuedEvents -= s.current.events;
     s.writing = true;
     injectPoint(InjectSite::kHs);
     s.writeSince = SteadyClock::now();
@@ -548,6 +592,7 @@ bool GenerateRuntime::overloadLocked(StreamState& s, OverloadReason reason)
     }
     s.queue.push_back(OutboundMessage{
         makeErrorResponse(s.requestId, kStallMessage, usage, oe::ERROR_CODE_OVERLOADED, true), true, usage});
+    s.queuedEvents = 1;
     s.terminalQueued = true;
     bool const needCancel = !s.engineDone;
     s.engineDone = true;
@@ -581,6 +626,15 @@ void GenerateRuntime::onWriteDone(std::shared_ptr<StreamState> const& state, boo
         return; // the RPC is broken; OnCancel / OnDone follow
     }
     mCounters.hs.fetch_add(1);
+    mCounters.hsEvents.fetch_add(s.current.events, std::memory_order_relaxed);
+    if (s.current.message.has_token())
+    {
+        auto const tokens = static_cast<std::size_t>(s.current.message.token().tokens_size());
+        mCounters.hsTokenMsgs.fetch_add(1, std::memory_order_relaxed);
+        mCounters.hsTokens.fetch_add(tokens, std::memory_order_relaxed);
+        mCounters.tokensPerTokenMsg[GenerateCounters::tokensPerTokenMsgBucket(tokens)].fetch_add(
+            1, std::memory_order_relaxed);
+    }
     ++s.written;
     if (s.current.terminal)
     {
@@ -597,6 +651,7 @@ void GenerateRuntime::onRpcCancel(std::shared_ptr<StreamState> const& state)
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         s.queue.clear();
+        s.queuedEvents = 0;
         if (!s.engineDone && !s.cancelPending)
         {
             needCancel = true;
@@ -621,6 +676,7 @@ void GenerateRuntime::onRpcDone(std::shared_ptr<StreamState> const& state)
         std::lock_guard<std::mutex> lock(s.mutex);
         s.sink = nullptr;
         s.queue.clear();
+        s.queuedEvents = 0;
         if (!s.engineDone && !s.cancelPending)
         {
             needCancel = true;
@@ -716,6 +772,7 @@ void GenerateRuntime::onEngineDead()
             auto const usage = state->formatter.usage();
             state->queue.push_back(
                 OutboundMessage{makeErrorResponse(state->requestId, kEngineDeadMessage, usage), true, usage});
+            state->queuedEvents += 1;
             state->terminalQueued = true;
             pumpLocked(*state);
         }
@@ -787,6 +844,7 @@ GenerateRuntime::QueueStats GenerateRuntime::queueStats() const
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         stats.queued += state->queue.size();
+        stats.queuedEvents += state->queuedEvents;
         stats.maxQueued = std::max(stats.maxQueued, state->queue.size());
         stats.writing += state->writing ? 1 : 0;
     }

@@ -64,8 +64,9 @@ public:
 struct OutboundMessage
 {
     openengine::v1::GenerateResponse message;
-    bool terminal = false; //!< Finish the RPC with OK once this message is written.
-    UsageCounts usage;     //!< Request usage when the message was formatted (for a stall error after it).
+    bool terminal = false;    //!< Finish the RPC with OK once this message is written.
+    UsageCounts usage;        //!< Request usage when the message was formatted (for a stall error after it).
+    std::uint32_t events = 1; //!< Formatted events this message carries (more than 1 once events were coalesced).
 };
 
 //! State of one Generate stream. Fields below the mutex are guarded by it.
@@ -80,17 +81,19 @@ struct StreamState
     std::mutex mutex;
     StreamFormatter formatter;
     std::deque<OutboundMessage> queue; //!< Formatted, not yet written.
+    std::size_t queuedEvents = 0;      //!< Sum of the queued messages' events (what the queue bound counts).
     OutboundMessage current;           //!< The message being written while writing is true.
     bool writing = false;
     SteadyClock::time_point writeSince{};
-    StreamSink* sink = nullptr;  //!< nullptr once the RPC is done.
-    bool engineDone = false;     //!< No further engine response is expected; not in the client id table.
-    bool cancelPending = false;  //!< RPC gone; waiting for the engine's terminal response (or the grace period).
+    StreamSink* sink = nullptr;       //!< nullptr once the RPC is done.
+    bool engineDone = false;          //!< No further engine response is expected; not in the client id table.
+    bool cancelPending = false;       //!< RPC gone; waiting for the engine's terminal response (or the grace period).
     SteadyClock::time_point cancelDeadline{};
-    bool terminalQueued = false; //!< The stream's last message is queued or being written.
-    bool stalled = false;        //!< The watchdog or the queue bound aborted the stream.
+    bool terminalQueued = false;      //!< The stream's last message is queued or being written.
+    bool stalled = false;             //!< The watchdog or the queue bound aborted the stream.
     bool finishCalled = false;
-    std::size_t maxDepth = 0;
+    std::size_t maxDepth = 0;         //!< Largest queuedEvents seen.
+    std::size_t maxDepthMessages = 0; //!< Largest queue.size() seen.
     std::uint64_t written = 0;
 };
 
