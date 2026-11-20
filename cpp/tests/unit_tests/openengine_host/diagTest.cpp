@@ -437,7 +437,16 @@ TEST(SegTime, TimesEveryRecvSegmentAndReconcilesWithCounters)
         ASSERT_TRUE(r.status.ok());
     }
     auto const& g = host.runtime->getCounters();
-    ASSERT_TRUE(HostHarness::waitFor([&] { return g.hs.load() > 0 && g.completed.load() == 4; }));
+    // Every RPC done: no write (and no OnWriteDone) is left to be timed.
+    ASSERT_TRUE(HostHarness::waitFor(
+        [&] { return g.hs.load() > 0 && g.completed.load() == 4 && host.runtime->liveStreams() == 0; }));
+
+    // The runtime goes away in stop(); keep the counters the report is checked against.
+    struct
+    {
+        std::uint64_t hd, hf, hs;
+    } const c{g.hd.load(), g.hf.load(), g.hs.load()};
+
     host.stop();
     auto const report = segTimeReport();
     ASSERT_FALSE(report.is_null());
@@ -449,12 +458,12 @@ TEST(SegTime, TimesEveryRecvSegmentAndReconcilesWithCounters)
     {
         EXPECT_GT(segN(report, name), 0U) << name;
     }
-    EXPECT_EQ(segN(report, "dispatch"), g.hd.load());
-    EXPECT_EQ(segN(report, "on_batch"), g.hf.load());
-    EXPECT_EQ(segN(report, "decode"), g.hf.load());
-    EXPECT_EQ(segN(report, "result_bytes"), g.hd.load()); // every item here is an LlmResponse with a result
+    EXPECT_EQ(segN(report, "dispatch"), c.hd);
+    EXPECT_EQ(segN(report, "on_batch"), c.hf);
+    EXPECT_EQ(segN(report, "decode"), c.hf);
+    EXPECT_EQ(segN(report, "result_bytes"), c.hd); // every item here is an LlmResponse with a result
     // Every message write is started once, from d1-ipc-recv or from a gRPC thread (OnWriteDone).
-    EXPECT_EQ(segN(report, "start_write_recv") + segN(report, "start_write_grpc"), g.hs.load());
+    EXPECT_EQ(segN(report, "start_write_recv") + segN(report, "start_write_grpc"), c.hs);
     for (auto const& [name, seg] : report["segments"].items())
     {
         std::uint64_t sum = 0;
