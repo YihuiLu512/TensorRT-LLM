@@ -165,6 +165,11 @@ def check_cpp_host_llm_args(llm_args: Mapping[str, Any], *, perf_metrics_enabled
         problems.append("return_perf_metrics off and no perf_metrics_output_dir")
     if llm_args.get("skip_tokenizer_init"):
         problems.append("a tokenizer (skip_tokenizer_init off)")
+    if llm_args.get("speculative_config") is not None:
+        problems.append(
+            "no speculative decoding (speculative_config unset; the C++ host does not apply "
+            "the request rules of speculative decoding)"
+        )
     if problems:
         raise ValueError("--openengine-host-impl cpp requires " + "; ".join(problems))
 

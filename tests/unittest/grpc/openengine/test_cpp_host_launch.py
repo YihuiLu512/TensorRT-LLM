@@ -155,6 +155,7 @@ def test_launcher_prerequisites_are_listed_together() -> None:
                 "orchestrator_type": "ray",
                 "enable_resource_governor": True,
                 "skip_tokenizer_init": True,
+                "speculative_config": {"decoding_type": "Eagle3", "max_draft_len": 3},
             },
             perf_metrics_enabled=True,
         )
@@ -165,8 +166,28 @@ def test_launcher_prerequisites_are_listed_together() -> None:
         "enable_resource_governor",
         "return_perf_metrics",
         "tokenizer",
+        "no speculative decoding",
     ):
         assert needle in message
+
+
+@pytest.mark.parametrize(
+    "speculative_config",
+    [
+        {"decoding_type": "Eagle3", "max_draft_len": 3},
+        {"decoding_type": "MTP", "num_nextn_predict_layers": 1},
+        SimpleNamespace(decoding_type="Eagle3"),
+    ],
+)
+def test_launcher_prerequisites_reject_speculative_decoding(speculative_config) -> None:
+    with pytest.raises(ValueError, match="no speculative decoding"):
+        cpp_host.check_cpp_host_llm_args(
+            {"num_serve_frontends": 2, "speculative_config": speculative_config},
+            perf_metrics_enabled=False,
+        )
+    cpp_host.check_cpp_host_llm_args(
+        {"num_serve_frontends": 2, "speculative_config": None}, perf_metrics_enabled=False
+    )
 
 
 def test_resolve_binary(tmp_path, monkeypatch) -> None:
@@ -343,6 +364,10 @@ def test_launcher_stops_the_cpp_host_before_its_server(host_binary, monkeypatch,
         ({"num_postprocess_workers": 2}, "num_postprocess_workers=0"),
         ({"return_perf_metrics": True}, "return_perf_metrics"),
         ({"num_serve_frontends": 3}, "num_serve_frontends=2"),
+        (
+            {"speculative_config": {"decoding_type": "Eagle3", "max_draft_len": 3}},
+            "no speculative decoding",
+        ),
     ],
 )
 def test_launcher_rejects_unsupported_settings_before_loading(
