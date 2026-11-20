@@ -17,6 +17,8 @@
 
 #include "tensorrt_llm/openengine_host/generateReactor.h"
 
+#include "tensorrt_llm/openengine_host/segTime.h"
+
 #include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
@@ -284,13 +286,16 @@ void GenerateRuntime::onBatch(pkl::Document&& batch)
     {
         mCounters.hd.fetch_add(1);
         injectPoint(InjectSite::kHd);
+        SegScope dispatchScope(Seg::kDispatch);
         dispatch(item);
     }
 }
 
 void GenerateRuntime::dispatch(ResponseItem const& item)
 {
+    SegScope findScope(Seg::kFind);
     auto state = mTable.find(item.clientId);
+    findScope.stop();
     if (!state)
     {
         countAndLog(
@@ -300,7 +305,9 @@ void GenerateRuntime::dispatch(ResponseItem const& item)
     auto& s = *state;
     bool needCancel = false;
     {
+        SegScope lockScope(Seg::kLockWait);
         std::lock_guard<std::mutex> lock(s.mutex);
+        lockScope.stop();
         bool const terminalItem = item.kind == ResponseItem::Kind::kError || item.isFinal;
         if (s.engineDone || s.cancelPending)
         {
@@ -318,8 +325,12 @@ void GenerateRuntime::dispatch(ResponseItem const& item)
                 {{"request_id", s.requestId}, {"error", item.errorMessage}});
         }
         StreamFormatter::Output out;
-        s.formatter.format(item, out);
+        {
+            SegScope formatScope(Seg::kFormat);
+            s.formatter.format(item, out);
+        }
         auto const usage = s.formatter.usage();
+        SegScope enqueueScope(Seg::kEnqueue);
         for (auto& message : out.messages)
         {
             if (!enqueueLocked(s, OutboundMessage{std::move(message), false, usage}))
@@ -328,6 +339,7 @@ void GenerateRuntime::dispatch(ResponseItem const& item)
                 break;
             }
         }
+        enqueueScope.stop();
         if (out.terminal && !s.stalled)
         {
             s.terminalQueued = true;
@@ -353,7 +365,8 @@ void GenerateRuntime::dispatch(ResponseItem const& item)
                 finishLocked(s, grpc::Status::OK);
             }
         }
-        pumpLocked(s);
+        SegScope pumpScope(Seg::kPumpRecv);
+        pumpLocked(s, Seg::kStartWriteRecv);
     }
     if (needCancel)
     {
@@ -376,7 +389,7 @@ bool GenerateRuntime::enqueueLocked(StreamState& s, OutboundMessage msg)
     return true;
 }
 
-void GenerateRuntime::pumpLocked(StreamState& s)
+void GenerateRuntime::pumpLocked(StreamState& s, Seg startWriteSeg)
 {
     if (s.writing || s.finishCalled || s.sink == nullptr || s.queue.empty())
     {
@@ -387,6 +400,7 @@ void GenerateRuntime::pumpLocked(StreamState& s)
     s.writing = true;
     injectPoint(InjectSite::kHs);
     s.writeSince = SteadyClock::now();
+    SegScope writeScope(startWriteSeg);
     s.sink->startWrite(&s.current.message);
 }
 
@@ -439,6 +453,7 @@ bool GenerateRuntime::overloadLocked(StreamState& s, OverloadReason reason)
 
 void GenerateRuntime::onWriteDone(std::shared_ptr<StreamState> const& state, bool ok)
 {
+    SegScope doneScope(Seg::kWriteDone);
     auto& s = *state;
     std::lock_guard<std::mutex> lock(s.mutex);
     s.writing = false;
@@ -453,7 +468,7 @@ void GenerateRuntime::onWriteDone(std::shared_ptr<StreamState> const& state, boo
         finishLocked(s, grpc::Status::OK);
         return;
     }
-    pumpLocked(s);
+    pumpLocked(s, Seg::kStartWriteGrpc);
 }
 
 void GenerateRuntime::onRpcCancel(std::shared_ptr<StreamState> const& state)

@@ -45,6 +45,7 @@ struct CliOptions
     std::uint32_t maxInflight = 0;       //!< --max-inflight N; 0 means unlimited.
     bool coalesceOnBacklog = false;      //!< --coalesce-on-backlog.
     std::string diagOut;                 //!< --diag-out DIR.
+    bool segTime = false;                //!< --segtime: segment timers on (also TLLM_D1_SEGTIME=1).
     LogLevel logLevel = LogLevel::kInfo; //!< --log-level error|warning|info|debug.
     bool help = false;                   //!< --help.
 };

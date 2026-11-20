@@ -107,6 +107,11 @@ CliOptions parseCli(std::vector<std::string> const& args)
         {
             o.diagOut = takeValue();
         }
+        else if (name == "--segtime")
+        {
+            noValue();
+            o.segTime = true;
+        }
         else if (name == "--log-level")
         {
             try
@@ -139,7 +144,7 @@ std::string cliUsage()
 {
     return "usage: trtllm-openengine-host --listen HOST:PORT [--launcher-endpoint HOST:PORT] [--template PATH]\n"
            "         [--grpc-threads N (4)] [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog]\n"
-           "         [--diag-out DIR] [--log-level error|warning|info|debug (info)]\n"
+           "         [--diag-out DIR] [--segtime] [--log-level error|warning|info|debug (info)]\n"
            "Attach information is read from TLLM_EXECUTOR_ATTACH_INFO and TLLM_EXECUTOR_FRONTEND_ID; READY is\n"
            "written to the pipe in TLLM_FRONTEND_READY_FD.\n";
 }

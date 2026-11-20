@@ -29,6 +29,7 @@
 #include "tensorrt_llm/openengine_host/formatter.h"
 #include "tensorrt_llm/openengine_host/requestBuilder.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
+#include "tensorrt_llm/openengine_host/segTime.h"
 #include "tensorrt_llm/openengine_host/streamTable.h"
 
 #include "openengine/v1/generation.pb.h"
@@ -197,7 +198,8 @@ private:
     };
 
     void dispatch(ResponseItem const& item);
-    void pumpLocked(StreamState& s);
+    //! startWriteSeg: the segment timer the startWrite call is counted in (which thread pumps).
+    void pumpLocked(StreamState& s, Seg startWriteSeg = Seg::kStartWriteGrpc);
     void finishLocked(StreamState& s, grpc::Status status);
     //! Queues msg (false when it would exceed the bound; the caller then overloads the stream).
     bool enqueueLocked(StreamState& s, OutboundMessage msg);

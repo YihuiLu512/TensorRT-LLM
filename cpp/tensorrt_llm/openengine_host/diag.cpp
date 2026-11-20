@@ -17,6 +17,8 @@
 
 #include "tensorrt_llm/openengine_host/diag.h"
 
+#include "tensorrt_llm/openengine_host/segTime.h"
+
 #include "tensorrt_llm/executor/version.h"
 #include "tensorrt_llm/openengine_host/control.h"
 #include "tensorrt_llm/openengine_host/generateReactor.h"
@@ -423,6 +425,10 @@ nlohmann::json DiagWriter::line(bool final)
             = {{"mode", "busy"}, {"ns", config.busyNs[i]}, {"applied", injectApplied(site)}, {"hits", hits}};
     }
     j["inject"] = std::move(inject);
+    if (segTimeEnabled())
+    {
+        j["segtime"] = segTimeReport();
+    }
     nlohmann::json threads = nlohmann::json::array();
     for (auto const& t : readThreadCpu())
     {

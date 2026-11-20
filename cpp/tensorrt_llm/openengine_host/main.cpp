@@ -36,6 +36,7 @@
 #include "tensorrt_llm/openengine_host/requestBuilder.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
 #include "tensorrt_llm/openengine_host/resultCodec.h"
+#include "tensorrt_llm/openengine_host/segTime.h"
 #include "tensorrt_llm/openengine_host/startupValidation.h"
 
 #include "openengine/v1/generation.pb.h"
@@ -185,8 +186,8 @@ nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, in
         {"frontend_id", a.frontendId}, {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint},
         {"template", o.templatePath}, {"template_model", templateModel}, {"grpc_threads", o.grpcThreads},
         {"max_inflight", o.maxInflight}, {"coalesce_on_backlog", o.coalesceOnBacklog}, {"inject", injectJson},
-        {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"},
-        {"threads", threads}};
+        {"segtime", oeh::segTimeEnabled()}, {"control", control.describe()}, {"profile", oeh::kCapabilityProfileName},
+        {"diag_jsonl", "diag.jsonl"}, {"threads", threads}};
 }
 
 } // namespace
@@ -275,6 +276,10 @@ int main(int argc, char** argv)
     {
         // Before any thread that reaches an injection point starts.
         auto const inject = oeh::configureInjectionFromEnvironment();
+        if (oeh::configureSegTimeFromEnvironment(opts.segTime))
+        {
+            logEvent(LogLevel::kWarning, "segtime_enabled", {});
+        }
         if (inject.any())
         {
             logEvent(LogLevel::kWarning, "inject_enabled",

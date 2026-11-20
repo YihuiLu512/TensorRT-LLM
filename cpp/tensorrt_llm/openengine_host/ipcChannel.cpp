@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/openengine_host/hostLog.h"
 #include "tensorrt_llm/openengine_host/pickle/decoder.h"
+#include "tensorrt_llm/openengine_host/segTime.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -200,19 +201,30 @@ void IpcChannel::recvLoop(std::shared_ptr<std::promise<void>> ready)
     pkl::Decoder const decoder;
     while (!mStopping.load())
     {
-        zmq::pollitem_t items[] = {{pull.handle(), 0, ZMQ_POLLIN, 0}};
-        zmq::poll(items, 1, kPollInterval);
-        if ((items[0].revents & ZMQ_POLLIN) == 0)
         {
-            continue;
+            SegScope pollScope(Seg::kPoll);
+            zmq::pollitem_t items[] = {{pull.handle(), 0, ZMQ_POLLIN, 0}};
+            zmq::poll(items, 1, kPollInterval);
+            if ((items[0].revents & ZMQ_POLLIN) == 0)
+            {
+                continue;
+            }
         }
+        SegScope frameScope(Seg::kFrame);
         zmq::message_t msg;
-        if (!pull.recv(msg, zmq::recv_flags::dontwait))
         {
-            continue;
+            SegScope recvScope(Seg::kRecv);
+            if (!pull.recv(msg, zmq::recv_flags::dontwait))
+            {
+                continue;
+            }
         }
         mCounters.framesReceived.fetch_add(1);
-        auto const opened = mFrame.open(std::string_view(static_cast<char const*>(msg.data()), msg.size()));
+        HmacFrame::Opened opened;
+        {
+            SegScope hmacScope(Seg::kHmac);
+            opened = mFrame.open(std::string_view(static_cast<char const*>(msg.data()), msg.size()));
+        }
         if (opened.status != HmacFrame::Status::kOk)
         {
             countAndLog(mCounters.badHmac, "ipc_frame_rejected", toString(opened.status));
@@ -221,6 +233,7 @@ void IpcChannel::recvLoop(std::shared_ptr<std::promise<void>> ready)
         pkl::Document doc;
         try
         {
+            SegScope pickleScope(Seg::kPickle);
             doc = decoder.decode(opened.payload);
         }
         catch (pkl::PickleError const& e)
@@ -240,6 +253,7 @@ void IpcChannel::recvLoop(std::shared_ptr<std::promise<void>> ready)
         }
         if (mOnBatch)
         {
+            SegScope batchScope(Seg::kOnBatch);
             mOnBatch(std::move(doc));
         }
     }

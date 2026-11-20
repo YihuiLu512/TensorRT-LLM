@@ -113,6 +113,7 @@ if(OEHOST_BUILD_HOST)
     ipcChannel.cpp
     responseDecoder.cpp
     resultCodec.cpp
+    segTime.cpp
     streamTable.cpp)
   target_link_libraries(oehost_host PUBLIC oehost_core oehost_proto oehost::zmq
                                            oehost::trtllm Threads::Threads)

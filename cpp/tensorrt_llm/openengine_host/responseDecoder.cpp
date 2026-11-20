@@ -17,6 +17,8 @@
 
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
 
+#include "tensorrt_llm/openengine_host/segTime.h"
+
 #include <nlohmann/json.hpp>
 
 #include <stdexcept>
@@ -264,6 +266,7 @@ ResponseAllowlist const& ResponseDecoder::getAllowlist() const noexcept
 
 DecodedBatch ResponseDecoder::decode(pkl::Node const* root) const
 {
+    SegScope decodeScope(Seg::kDecode);
     DecodedBatch batch;
     if (root == nullptr || !root->is<pkl::List>())
     {
@@ -343,6 +346,7 @@ DecodedBatch ResponseDecoder::decode(pkl::Node const* root) const
                     }
                     try
                     {
+                        SegScope resultScope(Seg::kResultBytes);
                         item.result = mDecodeResult(bytes->as<pkl::Bytes>().data);
                     }
                     catch (std::exception const& e)
@@ -355,7 +359,12 @@ DecodedBatch ResponseDecoder::decode(pkl::Node const* root) const
             {
                 throw ElementError{"unsupported response element " + globalName(cls)};
             }
-            if (auto const foreign = findForeignGlobal(element, mAllowlist); !foreign.empty())
+            std::string foreign;
+            {
+                SegScope scanScope(Seg::kAllowScan);
+                foreign = findForeignGlobal(element, mAllowlist);
+            }
+            if (!foreign.empty())
             {
                 throw ElementError{"response contains a class outside the allowlist: " + foreign};
             }

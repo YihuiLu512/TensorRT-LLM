@@ -23,6 +23,7 @@
 
 #include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
+#include "tensorrt_llm/openengine_host/segTime.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -390,6 +391,96 @@ TEST_F(DiagTest, InjectionAppearsInTheSelfReport)
     EXPECT_EQ(hd["ns"].get<std::uint64_t>(), 1000U);
     EXPECT_EQ(hd["applied"].get<std::uint64_t>(), hd["hits"].get<std::uint64_t>());
     EXPECT_EQ(hd["hits"].get<std::uint64_t>(), host.runtime->getCounters().hd.load());
+}
+
+//! Restores "segment timing off" whatever a test configured.
+class SegTimeGuard
+{
+public:
+    ~SegTimeGuard()
+    {
+        configureSegTime(false);
+    }
+};
+
+std::uint64_t segN(nlohmann::json const& report, char const* name)
+{
+    auto const& segs = report["segments"];
+    return segs.contains(name) ? segs[name]["n"].get<std::uint64_t>() : 0;
+}
+
+TEST(SegTime, OffByDefaultAndCountsNothing)
+{
+    SegTimeGuard guard;
+    configureSegTime(false);
+    HostHarness host;
+    host.start();
+    auto const r = host.generate(makeRequest("seg-off", 5, 1));
+    ASSERT_TRUE(r.status.ok());
+    EXPECT_FALSE(segTimeEnabled());
+    EXPECT_TRUE(segTimeReport().is_null());
+    configureSegTime(true); // a report right after enabling holds only what the calibration timed
+    auto const report = segTimeReport();
+    EXPECT_EQ(segN(report, "dispatch"), 0U);
+    EXPECT_GT(segN(report, "calibrate"), 0U);
+}
+
+TEST(SegTime, TimesEveryRecvSegmentAndReconcilesWithCounters)
+{
+    SegTimeGuard guard;
+    configureSegTime(true);
+    HostHarness host;
+    host.start();
+    for (int i = 0; i < 4; ++i)
+    {
+        auto const r = host.generate(makeRequest("seg-" + std::to_string(i), 6, 1));
+        ASSERT_TRUE(r.status.ok());
+    }
+    auto const& g = host.runtime->getCounters();
+    ASSERT_TRUE(HostHarness::waitFor([&] { return g.hs.load() > 0 && g.completed.load() == 4; }));
+    host.stop();
+    auto const report = segTimeReport();
+    ASSERT_FALSE(report.is_null());
+    auto const overhead = report["overhead_ns_per_scope"].get<double>();
+    EXPECT_GT(overhead, 0.0);
+    EXPECT_LT(overhead, 2000.0);
+    for (char const* name : {"poll", "recv", "hmac", "pickle", "on_batch", "frame", "decode", "allow_scan",
+             "result_bytes", "dispatch", "find", "lock_wait", "format", "enqueue", "pump_recv", "write_done"})
+    {
+        EXPECT_GT(segN(report, name), 0U) << name;
+    }
+    EXPECT_EQ(segN(report, "dispatch"), g.hd.load());
+    EXPECT_EQ(segN(report, "on_batch"), g.hf.load());
+    EXPECT_EQ(segN(report, "decode"), g.hf.load());
+    EXPECT_EQ(segN(report, "result_bytes"), g.hd.load()); // every item here is an LlmResponse with a result
+    // Every message write is started once, from d1-ipc-recv or from a gRPC thread (OnWriteDone).
+    EXPECT_EQ(segN(report, "start_write_recv") + segN(report, "start_write_grpc"), g.hs.load());
+    for (auto const& [name, seg] : report["segments"].items())
+    {
+        std::uint64_t sum = 0;
+        for (auto const& b : seg["hist"])
+        {
+            sum += b[1].get<std::uint64_t>();
+        }
+        EXPECT_EQ(sum, seg["n"].get<std::uint64_t>()) << name;
+    }
+    // The parts of a frame add up to no more than the frame.
+    auto const ns = [&](char const* name)
+    { return report["segments"].contains(name) ? report["segments"][name]["ns"].get<std::uint64_t>() : 0; };
+    EXPECT_LE(ns("recv") + ns("hmac") + ns("pickle") + ns("on_batch"), ns("frame"));
+    EXPECT_LE(ns("decode") + ns("dispatch"), ns("on_batch"));
+}
+
+TEST(SegTime, DiagLineCarriesTheReport)
+{
+    SegTimeGuard guard;
+    configureSegTime(true);
+    DiagWriter w(std::filesystem::temp_directory_path().string(), [] { return nlohmann::json::object(); });
+    auto const line = w.line(false);
+    ASSERT_TRUE(line.contains("segtime"));
+    EXPECT_TRUE(line["segtime"].contains("overhead_ns_per_scope"));
+    configureSegTime(false);
+    EXPECT_FALSE(w.line(false).contains("segtime"));
 }
 
 } // namespace
