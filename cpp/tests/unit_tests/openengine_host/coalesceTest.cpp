@@ -21,7 +21,6 @@
 #include "tensorrt_llm/openengine_host/coalesce.h"
 #include "tensorrt_llm/openengine_host/cliOptions.h"
 
-#include <google/protobuf/util/message_differencer.h>
 #include <gtest/gtest.h>
 
 #include <functional>
@@ -33,7 +32,6 @@ namespace
 
 using namespace tensorrt_llm::oehost;
 namespace oe = openengine::v1;
-using google::protobuf::util::MessageDifferencer;
 
 oe::GenerateResponse tokenMsg(
     std::vector<std::uint32_t> const& ids, std::uint32_t index = 0, bool logprobs = false, std::string const& text = "")
@@ -123,7 +121,8 @@ bool sameSequence(std::vector<oe::GenerateResponse> const& a, std::vector<oe::Ge
     }
     for (std::size_t i = 0; i < a.size(); ++i)
     {
-        if (!MessageDifferencer::Equals(a[i], b[i]))
+        // DebugString, not MessageDifferencer: the latter does not compile with GCC under -fsanitize=undefined.
+        if (a[i].DebugString() != b[i].DebugString())
         {
             return false;
         }
