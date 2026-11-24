@@ -103,6 +103,17 @@ class CoreControlService;
 struct CoreControl::Impl
 {
     Impl(CoreControlConfig cfg, CoreRuntime* rt, EngineControlFn engineFn, GoneHandler gone);
+    Impl(Impl const&) = delete;
+    Impl& operator=(Impl const&) = delete;
+
+    ~Impl()
+    {
+        // shutdown() joins the probe and no probe starts after it; a thread left here would std::terminate.
+        if (probeThread.joinable())
+        {
+            probeThread.join();
+        }
+    }
 
     using LoadDone = std::function<void(bool handled, grpc::Status const&, oe::LoadInfo const&)>;
 
@@ -613,7 +624,14 @@ void CoreControl::Impl::engineLoad(grpc::CallbackServerContext const* server, Lo
 
 void CoreControl::Impl::runProbe(std::string model, std::function<void(oe::HealthCheck const&)> done)
 {
-    std::lock_guard<std::mutex> lock(probeMutex);
+    std::unique_lock<std::mutex> lock(probeMutex);
+    if (shutDown)
+    {
+        // After shutdown() no probe thread starts: nothing would join it.
+        lock.unlock();
+        done(makeCheck("inference_probe", oe::HEALTH_STATE_DEGRADED, "trtllm-openengine-host is shutting down"));
+        return;
+    }
     probeWaiters.push_back(std::move(done));
     if (probeRunning)
     {
