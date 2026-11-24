@@ -122,6 +122,11 @@ if(OEHOST_BUILD_HOST)
   target_link_libraries(
     oehost_hostcore PUBLIC oehost_core oehost_proto oehost::json
                            OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+  # diag.cpp reports the source tree's version (executor/version.h, header
+  # only); the core does not link libtensorrt_llm.
+  target_include_directories(
+    oehost_hostcore SYSTEM
+    PRIVATE $<TARGET_PROPERTY:oehost_trtllm,INTERFACE_INCLUDE_DIRECTORIES>)
   set_target_properties(oehost_hostcore PROPERTIES POSITION_INDEPENDENT_CODE ON)
   oehost_target_options(oehost_hostcore)
 
@@ -209,6 +214,7 @@ if(OEHOST_BUILD_HOST AND TARGET oehost_request)
     trtllm_oeh_adapter SHARED
     ${OEHOST_TRTLLM_ADAPTER_SOURCES}
     adapterShim.cpp
+    eventFormatter.cpp
     requestBuilder.cpp
     requestRules.cpp
     segTime.cpp
