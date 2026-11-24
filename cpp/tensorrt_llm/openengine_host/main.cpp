@@ -27,7 +27,6 @@
 //! engine shutdown sentinel.
 
 #include "tensorrt_llm/openengine_host/adapterLoader.h"
-#include "tensorrt_llm/openengine_host/capability.h"
 #include "tensorrt_llm/openengine_host/cliOptions.h"
 #include "tensorrt_llm/openengine_host/coreControl.h"
 #include "tensorrt_llm/openengine_host/coreRuntime.h"
@@ -245,8 +244,7 @@ nlohmann::json metaJson(oeh::CliOptions const& o, int port, oeh::CoreControl con
         {"grpc_threads", o.grpcThreads}, {"dispatch_threads", o.dispatchThreads}, {"max_inflight", o.maxInflight},
         {"coalesce_on_backlog", o.coalesceOnBacklog}, {"coalesce_max_tokens", o.coalesceMaxTokens},
         {"inject", injectJson}, {"segtime", oeh::segTimeEnabled()}, {"control", control.describe()},
-        {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"}, {"threads", threads},
-        {"adapter", adapter.describe()}};
+        {"diag_jsonl", "diag.jsonl"}, {"threads", threads}, {"adapter", adapter.describe()}};
     auto extra = adapterMeta;
     extra.erase("generate_enabled");
     extra.erase("probe_token_id");

@@ -107,7 +107,6 @@ if(OEHOST_BUILD_HOST)
   add_library(
     oehost_hostcore STATIC
     adapterLoader.cpp
-    capability.cpp
     cliOptions.cpp
     coalesce.cpp
     coreControl.cpp
@@ -137,6 +136,7 @@ if(OEHOST_BUILD_HOST)
   # (with adapterShim.cpp in place of the core's logging and injection) and, for
   # the unit tests and the in-process classes below, against the core.
   set(OEHOST_TRTLLM_ADAPTER_SOURCES
+      capability.cpp
       formatter.cpp
       ipcChannel.cpp
       launcherControl.cpp

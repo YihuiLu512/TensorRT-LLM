@@ -17,7 +17,6 @@
 
 #include "tensorrt_llm/openengine_host/coreControl.h"
 
-#include "tensorrt_llm/openengine_host/capability.h"
 #include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
@@ -201,7 +200,6 @@ public:
             {
                 if (status.ok())
                 {
-                    rewriteServerInfo(info);
                     response->Swap(&info);
                 }
                 reactor->Finish(status);
@@ -223,7 +221,6 @@ public:
             {
                 if (status.ok())
                 {
-                    rewriteModelInfo(info);
                     response->Swap(&info);
                 }
                 reactor->Finish(status);
@@ -851,14 +848,8 @@ CoreControl::State CoreControl::state() const
 
 nlohmann::json CoreControl::describe() const
 {
-    nlohmann::json rules = nlohmann::json::array();
-    for (auto const& r : capabilityProfileV1())
-    {
-        rules.push_back({{"section", r.section}, {"key", r.key}, {"declare", r.declare}});
-    }
     auto const& c = mImpl->config;
-    return {{"load_cache_ttl_ms", c.loadCacheTtl.count()}, {"probe_timeout_ms", c.probeTimeout.count()},
-        {"profile", kCapabilityProfileName}, {"profile_rules", rules}};
+    return {{"load_cache_ttl_ms", c.loadCacheTtl.count()}, {"probe_timeout_ms", c.probeTimeout.count()}};
 }
 
 } // namespace tensorrt_llm::oehost

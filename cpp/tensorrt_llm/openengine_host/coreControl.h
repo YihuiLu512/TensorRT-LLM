@@ -18,10 +18,11 @@
 #pragma once
 
 //! openengine.v1.Control of the core host. Engine-specific methods (GetServerInfo, GetModelInfo, GetLoad, Health's
-//! model check, GetKvEventSources) go to the adapter (oeh_adapter.control) as serialized requests; the core adds
-//! the capability profile (capability.h), its own load counters, the host state of Health, the inference probe, and
-//! serves Abort / LoRA / SubscribeKvEvents itself. The adapter's health (oeh_sink.on_health) and loss
-//! (oeh_sink.on_gone) are inputs of the grpc.health.v1 state published through HostServices.
+//! model check, GetKvEventSources) go to the adapter (oeh_adapter.control) as serialized requests; the adapter's
+//! ServerInfo / ModelInfo declarations are published as they are (an adapter applies its own capability profile, as
+//! the TRT-LLM adapter does with capability.h). The core adds its own load counters, the host state of Health, the
+//! inference probe, and serves Abort / LoRA / SubscribeKvEvents itself. The adapter's health (oeh_sink.on_health) and
+//! loss (oeh_sink.on_gone) are inputs of the grpc.health.v1 state published through HostServices.
 
 #include "tensorrt_llm/openengine_host/oehost_adapter.h"
 

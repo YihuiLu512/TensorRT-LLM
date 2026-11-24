@@ -17,10 +17,13 @@
 
 #include "tensorrt_llm/openengine_host/launcherControl.h"
 
+#include "tensorrt_llm/openengine_host/capability.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
 #include "grpc/health/v1/health.pb.h"
 #include "openengine/v1/lifecycle.pb.h"
+#include "openengine/v1/model.pb.h"
+#include "openengine/v1/server.pb.h"
 
 #include <cstddef>
 #include <ctime>
@@ -37,6 +40,20 @@ namespace
 
 namespace hv1 = grpc::health::v1;
 namespace oe = openengine::v1;
+
+//! The launcher's declaration rewritten to what this host implements (capability profile v1). A reply that does not
+//! parse is passed on unchanged, so the core reports it as it would any malformed reply.
+template <typename Message>
+std::string rewrittenToProfile(std::string_view reply, std::size_t (*rewrite)(Message&))
+{
+    Message info;
+    if (!info.ParseFromArray(reply.data(), static_cast<int>(reply.size())))
+    {
+        return std::string(reply);
+    }
+    rewrite(info);
+    return info.SerializeAsString();
+}
 
 constexpr std::chrono::milliseconds kCancelWait{2000};
 constexpr int kExitLauncherGone = 5;
@@ -161,10 +178,20 @@ bool LauncherControl::control(
         deadline = deadlineUnixNs;
     }
     bool const isHealth = method == OEH_CONTROL_HEALTH;
+    bool const isServerInfo = method == OEH_CONTROL_GET_SERVER_INFO;
+    bool const isModelInfo = method == OEH_CONTROL_GET_MODEL_INFO;
     std::string const full = "/openengine.v1.Control/" + std::string(method);
     bool const started = startCall(full.c_str(), std::string(request), deadline,
-        [done, doneCtx, isHealth](int code, std::string_view reply, std::string_view error)
+        [done, doneCtx, isHealth, isServerInfo, isModelInfo](int code, std::string_view reply, std::string_view error)
         {
+            if (code == 0 && (isServerInfo || isModelInfo))
+            {
+                std::string const rewritten = isServerInfo
+                    ? rewrittenToProfile<oe::ServerInfo>(reply, &rewriteServerInfo)
+                    : rewrittenToProfile<oe::ModelInfo>(reply, &rewriteModelInfo);
+                done(doneCtx, 0, oeh::bytesOf(rewritten), oeh::bytesOf(error));
+                return;
+            }
             if (!isHealth)
             {
                 done(doneCtx, code, oeh::bytesOf(reply), oeh::bytesOf(error));
@@ -393,9 +420,15 @@ LauncherControl::State LauncherControl::state() const
 nlohmann::json LauncherControl::describe() const
 {
     auto const& c = mConfig;
+    nlohmann::json rules = nlohmann::json::array();
+    for (auto const& r : capabilityProfileV1())
+    {
+        rules.push_back({{"section", r.section}, {"key", r.key}, {"declare", r.declare}});
+    }
     return {{"launcher_endpoint", c.launcherEndpoint}, {"monitor_period_ms", c.monitorPeriod.count()},
         {"monitor_timeout_ms", c.monitorTimeout.count()}, {"monitor_failure_limit", c.monitorFailureLimit},
-        {"forward_timeout_ms", c.forwardTimeout.count()}, {"parent_pid", c.parentPid}};
+        {"forward_timeout_ms", c.forwardTimeout.count()}, {"parent_pid", c.parentPid},
+        {"profile", kCapabilityProfileName}, {"profile_rules", rules}};
 }
 
 } // namespace tensorrt_llm::oehost

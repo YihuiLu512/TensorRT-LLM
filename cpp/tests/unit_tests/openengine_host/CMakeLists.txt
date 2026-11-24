@@ -65,6 +65,8 @@ if(TARGET oehost_host)
   oehost_host_test(oehostGenerateReactorTest generateReactorTest.cpp)
   oehost_host_test(oehostControlTest controlTest.cpp)
   oehost_host_test(oehostDiagTest diagTest.cpp)
+  oehost_host_test(oehostCapabilityPassthroughTest
+                   capabilityPassthroughTest.cpp)
 endif()
 
 # RequestBuilder tests and the request corpus driver (only when the

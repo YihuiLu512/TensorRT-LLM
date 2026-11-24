@@ -29,6 +29,7 @@
 
 #include "tensorrt_llm/openengine_host/adapterShim.h"
 #include "tensorrt_llm/openengine_host/attach.h"
+#include "tensorrt_llm/openengine_host/capability.h"
 #include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/formatter.h"
 #include "tensorrt_llm/openengine_host/hmacFrame.h"
@@ -260,6 +261,7 @@ public:
             j["template_model"] = mTemplateModel;
             j["probe_model"] = mTemplateModel;
             j["probe_token_id"] = 1;
+            j["profile"] = kCapabilityProfileName;
             if (mLauncher)
             {
                 j["control"] = mLauncher->describe();
