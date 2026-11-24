@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/openengine_host/coreControl.h"
 
+#include "tensorrt_llm/openengine_host/coreCapability.h"
 #include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
@@ -211,6 +212,7 @@ public:
             {
                 if (status.ok())
                 {
+                    intersectServerInfoWithCore(info);
                     response->Swap(&info);
                 }
                 reactor->Finish(status);
@@ -232,6 +234,7 @@ public:
             {
                 if (status.ok())
                 {
+                    intersectModelInfoWithCore(info);
                     response->Swap(&info);
                 }
                 reactor->Finish(status);

@@ -17,8 +17,9 @@
 
 #pragma once
 
-//! Capability profile v1 of the engine host core: what the host implements. A launcher / engine declaration
-//! (ModelInfo, ServerInfo) is published as the intersection with this profile.
+//! Capability profile v1 of the TRT-LLM adapter: what the TRT-LLM engine side behind this host implements.
+//! LauncherControl publishes the launcher's declaration (ModelInfo, ServerInfo) as the intersection with this profile;
+//! the core then applies only its own limits (coreCapability.h), which the profile's output already satisfies.
 
 #include <nlohmann/json.hpp>
 

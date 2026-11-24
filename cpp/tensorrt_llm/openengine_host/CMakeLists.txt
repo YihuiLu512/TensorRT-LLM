@@ -109,6 +109,7 @@ if(OEHOST_BUILD_HOST)
     adapterLoader.cpp
     cliOptions.cpp
     coalesce.cpp
+    coreCapability.cpp
     coreControl.cpp
     coreRuntime.cpp
     diag.cpp

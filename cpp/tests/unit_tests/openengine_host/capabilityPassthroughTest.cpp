@@ -15,16 +15,18 @@
  * limitations under the License.
  */
 
-// Who applies the capability profile. The core publishes an adapter's ServerInfo / ModelInfo exactly as the adapter
-// returns them (CoreControl over an EngineControlFn), whatever the adapter declares. The TRT-LLM adapter's side of
-// Control (LauncherControl, here through the in-process ControlPlane and a scripted launcher) applies profile v1
-// exactly once: what a client receives equals the launcher's declaration passed through rewriteModelInfo /
-// rewriteServerInfo, field for field.
+// Who narrows a capability declaration. The core publishes an adapter's ServerInfo / ModelInfo intersected with the
+// core's own limits (coreCapability.h, CoreControl over an EngineControlFn): what the core can deliver passes through
+// unchanged, what it cannot is narrowed. The TRT-LLM adapter's side of Control (LauncherControl, here through the
+// in-process ControlPlane and a scripted launcher) applies profile v1: what a client receives equals the launcher's
+// declaration passed through rewriteModelInfo / rewriteServerInfo, field for field, because the profile's output is
+// already within the core's limits.
 
 #include "fakeLauncher.h"
 #include "hostHarness.h"
 
 #include "tensorrt_llm/openengine_host/capability.h"
+#include "tensorrt_llm/openengine_host/coreCapability.h"
 #include "tensorrt_llm/openengine_host/coreControl.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
 #include "tensorrt_llm/openengine_host/oehost_adapter.h"
@@ -107,6 +109,9 @@ oe::ServerInfo richServerInfo()
     s.mutable_capacity()->set_max_running_requests(64);
     s.mutable_capacity()->set_max_loras(4);
     s.mutable_kv_connector()->set_enabled(true);
+    s.mutable_kv_connector()->set_supports_remote_prefill(true);
+    s.mutable_kv_connector()->set_supports_decode_pull(true);
+    s.mutable_kv_connector()->set_supports_abort_cleanup(true);
     auto& extra = *s.mutable_extra()->mutable_fields();
     extra["trtllm.conventions_version"].set_string_value("v1");
     extra["trtllm_supports_dp_rank_targeting"].set_bool_value(true);
@@ -164,37 +169,125 @@ protected:
     std::unique_ptr<oe::Control::Stub> stub;
 };
 
-TEST_F(CorePassthrough, ModelInfoIsTheAdaptersDeclaration)
+TEST_F(CorePassthrough, ModelInfoIsTheAdaptersDeclarationWithinCoreLimits)
 {
     oe::ModelInfo info;
     auto const status = call(&oe::Control::Stub::GetModelInfo, oe::GetModelInfoRequest(), info);
     ASSERT_TRUE(status.ok()) << status.error_message();
-    EXPECT_EQ(canonical(modelInfo), canonical(info)) << "expected:\n"
-                                                     << modelInfo.DebugString() << "got:\n"
-                                                     << info.DebugString();
+    // Narrowed: one output sequence, no prompt logprobs, no LoRA. Everything else is the declaration.
+    auto expected = modelInfo;
+    expected.mutable_generation()->set_max_num_sequences(1);
+    expected.mutable_generation()->mutable_prompt_logprobs()->Clear();
+    expected.mutable_generation()->mutable_prompt_logprobs()->set_supported(false);
+    expected.set_supports_lora(false);
+    EXPECT_EQ(canonical(expected), canonical(info)) << "expected:\n"
+                                                    << expected.DebugString() << "got:\n"
+                                                    << info.DebugString();
+    EXPECT_EQ(info.generation().max_num_sequences(), 1U);
+    EXPECT_FALSE(info.generation().prompt_logprobs().supported());
+    EXPECT_FALSE(info.supports_lora());
     EXPECT_TRUE(info.generation().output_logprobs().supported());
     EXPECT_EQ(info.generation().output_logprobs().max_top_n(), 20U);
     EXPECT_TRUE(info.generation().guided_decoding().supported());
-    EXPECT_EQ(info.generation().max_num_sequences(), 8U);
     EXPECT_TRUE(info.generation().supports_priority());
+    EXPECT_TRUE(info.supports_text_input());
     EXPECT_EQ(info.max_output_tokens(), 2048U);
     EXPECT_EQ(info.extra().fields().count("glm5.engine_build"), 1U);
+    EXPECT_EQ(info.extra().fields().count("trtllm_image_routing_version"), 1U);
 }
 
-TEST_F(CorePassthrough, ServerInfoIsTheAdaptersDeclaration)
+TEST_F(CorePassthrough, ServerInfoIsTheAdaptersDeclarationWithinCoreLimits)
 {
     oe::ServerInfo info;
     auto const status = call(&oe::Control::Stub::GetServerInfo, oe::GetServerInfoRequest(), info);
     ASSERT_TRUE(status.ok()) << status.error_message();
-    EXPECT_EQ(canonical(serverInfo), canonical(info)) << "expected:\n"
-                                                      << serverInfo.DebugString() << "got:\n"
-                                                      << info.DebugString();
-    EXPECT_EQ(info.capacity().max_loras(), 4U);
-    EXPECT_TRUE(info.has_kv_connector());
+    // Narrowed: no resident LoRA capacity, no remote prefill, no abort cleanup. Everything else is the declaration.
+    auto expected = serverInfo;
+    expected.mutable_capacity()->clear_max_loras();
+    expected.mutable_kv_connector()->set_supports_remote_prefill(false);
+    expected.mutable_kv_connector()->set_supports_abort_cleanup(false);
+    EXPECT_EQ(canonical(expected), canonical(info)) << "expected:\n"
+                                                    << expected.DebugString() << "got:\n"
+                                                    << info.DebugString();
+    EXPECT_FALSE(info.capacity().has_max_loras());
+    EXPECT_EQ(info.capacity().max_running_requests(), 64U);
+    EXPECT_TRUE(info.kv_connector().enabled());
+    EXPECT_TRUE(info.kv_connector().supports_decode_pull());
     EXPECT_EQ(info.extra().fields().count("glm5.engine_build"), 1U);
+    EXPECT_EQ(info.extra().fields().count("trtllm_supports_dp_rank_targeting"), 1U);
 }
 
-//! The TRT-LLM adapter's Control side in front of a scripted launcher: profile v1, applied once.
+TEST(CoreLimits, CandidatesAreCappedAtTheEventAbiWidth)
+{
+    oe::ModelInfo info;
+    auto& out = *info.mutable_generation()->mutable_output_logprobs();
+    out.set_supported(true);
+    out.add_candidate_selection_modes(oe::CANDIDATE_TOKEN_SELECTION_MODE_ALL);
+    out.add_candidate_selection_modes(oe::CANDIDATE_TOKEN_SELECTION_MODE_TOP_N);
+    out.add_candidate_selection_modes(oe::CANDIDATE_TOKEN_SELECTION_MODE_TOKEN_IDS);
+    out.set_max_top_n(1000);
+    EXPECT_EQ(intersectModelInfoWithCore(info), 2U);
+    auto const& got = info.generation().output_logprobs();
+    EXPECT_TRUE(got.supported());
+    EXPECT_EQ(got.max_top_n(), kCoreMaxCandidatesPerToken);
+    ASSERT_EQ(got.candidate_selection_modes_size(), 2);
+    EXPECT_EQ(got.candidate_selection_modes(0), oe::CANDIDATE_TOKEN_SELECTION_MODE_TOP_N);
+    EXPECT_EQ(got.candidate_selection_modes(1), oe::CANDIDATE_TOKEN_SELECTION_MODE_TOKEN_IDS);
+}
+
+//! A glm-style declaration (what the glm adapter declares today) is already within the core's limits: unchanged.
+TEST(CoreLimits, DeclarationWithinTheLimitsIsUnchanged)
+{
+    oe::ModelInfo model;
+    model.set_model_id("glm-mock");
+    model.set_supports_token_ids_input(true);
+    model.set_supports_text_input(false);
+    model.set_supports_lora(false);
+    auto& g = *model.mutable_generation();
+    g.mutable_prompt_logprobs()->set_supported(false);
+    g.mutable_prompt_logprobs()->set_max_top_n(0);
+    g.mutable_output_logprobs()->set_supported(true);
+    g.mutable_output_logprobs()->add_candidate_selection_modes(oe::CANDIDATE_TOKEN_SELECTION_MODE_TOP_N);
+    g.mutable_output_logprobs()->set_max_top_n(20);
+    g.set_max_num_sequences(1);
+    g.set_supports_stop_in_output(true);
+    (*model.mutable_extra()->mutable_fields())["glm5.engine_build"].set_string_value("b1");
+    auto const modelBefore = canonical(model);
+    EXPECT_EQ(intersectModelInfoWithCore(model), 0U);
+    EXPECT_EQ(canonical(model), modelBefore);
+
+    oe::ServerInfo server;
+    server.set_engine_name("glm5_serve");
+    server.mutable_kv_connector()->set_enabled(false);
+    server.mutable_kv_connector()->set_supports_abort_cleanup(false);
+    server.mutable_capacity()->set_max_running_requests(8);
+    auto const serverBefore = canonical(server);
+    EXPECT_EQ(intersectServerInfoWithCore(server), 0U);
+    EXPECT_EQ(canonical(server), serverBefore);
+}
+
+//! Profile v1's output is within the core's limits, so the core's intersection leaves it unchanged, even for a launcher
+//! declaration that exceeds every core limit.
+TEST(TrtllmProfileWithinCoreLimits, IntersectionDoesNotChangeTheProfilesOutput)
+{
+    auto model = richModelInfo();
+    auto& out = *model.mutable_generation()->mutable_output_logprobs();
+    out.add_candidate_selection_modes(oe::CANDIDATE_TOKEN_SELECTION_MODE_ALL);
+    out.set_max_top_n(1000);
+    rewriteModelInfo(model);
+    auto const modelRewritten = canonical(model);
+    EXPECT_EQ(intersectModelInfoWithCore(model), 0U);
+    EXPECT_EQ(canonical(model), modelRewritten);
+
+    auto server = richServerInfo();
+    rewriteServerInfo(server);
+    auto const serverRewritten = canonical(server);
+    EXPECT_EQ(intersectServerInfoWithCore(server), 0U);
+    EXPECT_EQ(canonical(server), serverRewritten);
+}
+
+//! The TRT-LLM adapter's Control side in front of a scripted launcher: profile v1 (the core's intersection on top of
+//! it changes nothing, see above).
 class TrtllmProfile : public ::testing::Test
 {
 protected:

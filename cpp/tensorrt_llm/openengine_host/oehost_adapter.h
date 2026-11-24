@@ -207,7 +207,11 @@ extern "C"
     } oeh_host;
 
 /* Control methods of oeh_adapter.control: the openengine.v1.Control method name; request and reply are the
-   serialized request and response messages of that method. */
+   serialized request and response messages of that method. A GetServerInfo / GetModelInfo reply is the adapter's
+   declaration; the core publishes it narrowed to what the core itself can deliver (the intersection: at most one
+   output sequence, no prompt logprobs, at most 255 candidates per token and no ALL candidate mode, no LoRA and no
+   capacity.max_loras, no kv_connector remote prefill or abort cleanup) and otherwise unchanged. Engine-specific
+   limits are the adapter's to apply. */
 #define OEH_CONTROL_GET_SERVER_INFO "GetServerInfo"
 #define OEH_CONTROL_GET_MODEL_INFO "GetModelInfo"
 #define OEH_CONTROL_GET_LOAD "GetLoad"

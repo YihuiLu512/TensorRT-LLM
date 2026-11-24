@@ -19,11 +19,11 @@
 
 //! The TRT-LLM adapter's side of Control (D-05, D-17): forwards the engine-specific Control calls
 //! (oeh_adapter.control) to the launcher's private port, rewriting the launcher's ServerInfo / ModelInfo to the
-//! host's capability profile v1 (capability.h) before they reach the core, and supervises the launcher (thread d1-ctl):
-//! every monitorPeriod the launcher's grpc.health.v1 Check("") with monitorTimeout; after monitorFailureLimit
-//! consecutive failures, or when the parent process changes, the launcher is gone (oeh_sink.on_gone, exit status 5).
-//! The launcher's SERVING state is reported after every check (oeh_sink.on_health). All calls go through the host's
-//! unary call service (oeh_host.call_unary), so this code does not link gRPC.
+//! TRT-LLM adapter's capability profile v1 (capability.h) before they reach the core, and supervises the launcher
+//! (thread d1-ctl): every monitorPeriod the launcher's grpc.health.v1 Check("") with monitorTimeout; after
+//! monitorFailureLimit consecutive failures, or when the parent process changes, the launcher is gone
+//! (oeh_sink.on_gone, exit status 5). The launcher's SERVING state is reported after every check (oeh_sink.on_health).
+//! All calls go through the host's unary call service (oeh_host.call_unary), so this code does not link gRPC.
 
 #include "tensorrt_llm/openengine_host/oehost_adapter.hpp"
 
@@ -88,7 +88,7 @@ public:
     };
 
     [[nodiscard]] State state() const;
-    //! For meta.json: endpoint and supervision parameters.
+    //! For meta.json: endpoint, supervision parameters, capability profile and its rules.
     [[nodiscard]] nlohmann::json describe() const;
 
 private:
