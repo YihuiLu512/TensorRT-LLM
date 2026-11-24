@@ -31,8 +31,9 @@
 
 #include "openengine/v1/openengine.grpc.pb.h"
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/struct.pb.h>
-#include <google/protobuf/util/message_differencer.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
@@ -46,8 +47,21 @@ namespace
 using namespace tensorrt_llm::oehost;
 namespace t = tensorrt_llm::oehost::test;
 namespace oe = openengine::v1;
-using google::protobuf::util::MessageDifferencer;
 using namespace std::chrono_literals;
+
+//! Deterministic wire bytes (map entries sorted), so two equal messages compare equal byte for byte.
+std::string canonical(google::protobuf::Message const& m)
+{
+    std::string bytes;
+    bool ok = false;
+    {
+        google::protobuf::io::StringOutputStream stream(&bytes);
+        google::protobuf::io::CodedOutputStream out(&stream);
+        out.SetSerializationDeterministic(true);
+        ok = m.SerializeToCodedStream(&out);
+    }
+    return ok ? bytes : std::string("<serialization failed>");
+}
 
 //! A declaration that profile v1 would narrow everywhere: every capability on, a field the profile clears, and
 //! Struct keys the profile does not list.
@@ -155,10 +169,9 @@ TEST_F(CorePassthrough, ModelInfoIsTheAdaptersDeclaration)
     oe::ModelInfo info;
     auto const status = call(&oe::Control::Stub::GetModelInfo, oe::GetModelInfoRequest(), info);
     ASSERT_TRUE(status.ok()) << status.error_message();
-    std::string diff;
-    MessageDifferencer d;
-    d.ReportDifferencesToString(&diff);
-    EXPECT_TRUE(d.Compare(modelInfo, info)) << diff;
+    EXPECT_EQ(canonical(modelInfo), canonical(info)) << "expected:\n"
+                                                     << modelInfo.DebugString() << "got:\n"
+                                                     << info.DebugString();
     EXPECT_TRUE(info.generation().output_logprobs().supported());
     EXPECT_EQ(info.generation().output_logprobs().max_top_n(), 20U);
     EXPECT_TRUE(info.generation().guided_decoding().supported());
@@ -173,10 +186,9 @@ TEST_F(CorePassthrough, ServerInfoIsTheAdaptersDeclaration)
     oe::ServerInfo info;
     auto const status = call(&oe::Control::Stub::GetServerInfo, oe::GetServerInfoRequest(), info);
     ASSERT_TRUE(status.ok()) << status.error_message();
-    std::string diff;
-    MessageDifferencer d;
-    d.ReportDifferencesToString(&diff);
-    EXPECT_TRUE(d.Compare(serverInfo, info)) << diff;
+    EXPECT_EQ(canonical(serverInfo), canonical(info)) << "expected:\n"
+                                                      << serverInfo.DebugString() << "got:\n"
+                                                      << info.DebugString();
     EXPECT_EQ(info.capacity().max_loras(), 4U);
     EXPECT_TRUE(info.has_kv_connector());
     EXPECT_EQ(info.extra().fields().count("glm5.engine_build"), 1U);
@@ -217,10 +229,9 @@ TEST_F(TrtllmProfile, ModelInfoIsTheLaunchersDeclarationRewrittenOnce)
     ASSERT_TRUE(status.ok()) << status.error_message();
     auto expected = declared;
     rewriteModelInfo(expected);
-    std::string diff;
-    MessageDifferencer d;
-    d.ReportDifferencesToString(&diff);
-    EXPECT_TRUE(d.Compare(expected, info)) << diff;
+    EXPECT_EQ(canonical(expected), canonical(info)) << "expected:\n"
+                                                    << expected.DebugString() << "got:\n"
+                                                    << info.DebugString();
     EXPECT_FALSE(info.generation().output_logprobs().supported());
     EXPECT_EQ(info.generation().max_num_sequences(), 1U);
     EXPECT_EQ(info.extra().fields().count("glm5.engine_build"), 0U);
@@ -235,10 +246,9 @@ TEST_F(TrtllmProfile, ServerInfoIsTheLaunchersDeclarationRewrittenOnce)
     ASSERT_TRUE(status.ok()) << status.error_message();
     auto expected = declared;
     rewriteServerInfo(expected);
-    std::string diff;
-    MessageDifferencer d;
-    d.ReportDifferencesToString(&diff);
-    EXPECT_TRUE(d.Compare(expected, info)) << diff;
+    EXPECT_EQ(canonical(expected), canonical(info)) << "expected:\n"
+                                                    << expected.DebugString() << "got:\n"
+                                                    << info.DebugString();
     EXPECT_FALSE(info.capacity().has_max_loras());
     EXPECT_FALSE(info.has_kv_connector());
 }
