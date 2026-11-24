@@ -21,3 +21,15 @@
 # below names that frame: anchored at the start, with the pinned Abseil namespace and the
 # first parameter type, and no wildcard.
 leak:^absl::lts_20250512::base_internal::SetCurrentThreadIdentity(absl::lts_20250512::base_internal::ThreadIdentity
+#
+# The host loads its engine adapter with dlopen, so libtensorrt_llm and the PyTorch libraries it
+# depends on are loaded at run time instead of at process start. One 24-byte object that
+# libtorch_cuda's static initializer for CachingHostAllocator.cpp allocates is then reported as a
+# direct leak at exit; the same library linked at process start reports nothing. Any dlopen of
+# libtensorrt_llm.so shows it (RTLD_LOCAL or RTLD_GLOBAL, with or without RTLD_NODELETE), so it
+# belongs to that third-party initializer, not to the host. Its allocation stack is:
+#   operator new
+#   _GLOBAL__sub_I_CachingHostAllocator.cpp (libtorch_cuda.so)
+#   <ld.so: _dl_init during dlopen>
+# The entry names exactly that initializer frame: anchored at both ends, no wildcard.
+leak:^_GLOBAL__sub_I_CachingHostAllocator.cpp$
