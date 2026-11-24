@@ -117,6 +117,21 @@ std::vector<int> parseCpus(nlohmann::json const& v)
     return cpus;
 }
 
+//! Keys trtllm-openengine-host puts into every adapter's config before --adapter-config (main.cpp adapterConfig).
+bool isHostKey(std::string const& key)
+{
+    static char const* const kHostKeys[] = {
+        "template", "launcher_endpoint", "parent_pid", "log_level", "inject", "segtime", "git_sha", "startup_fields"};
+    for (auto const* k : kHostKeys)
+    {
+        if (key == k)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 NullConfig parseNullConfig(std::string_view json)
@@ -199,6 +214,10 @@ NullConfig parseNullConfig(std::string_view json)
                 }
                 c.deadAfterItems = number(fv, "fault.dead_after_items", std::numeric_limits<std::uint64_t>::max());
             }
+        }
+        else if (isHostKey(key))
+        {
+            // Written by trtllm-openengine-host into every adapter's config; nothing for the null engine.
         }
         else
         {

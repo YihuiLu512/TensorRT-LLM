@@ -80,6 +80,16 @@ TEST(NullConfig, EveryKeyMapsToItsSinFlag)
     EXPECT_EQ(nl::parseNullConfig(R"({"cpus": "7,8,9"})").cpus, (std::vector<int>{7, 8, 9})); // --sin-cpus 7,8,9
 }
 
+TEST(NullConfig, IgnoresTheKeysTheHostAdds)
+{
+    // trtllm-openengine-host merges --adapter-config over these keys (main.cpp adapterConfig).
+    auto const c = nl::parseNullConfig(R"({"parent_pid": 7, "log_level": "info", "inject": false, "segtime": false,
+        "git_sha": "abc", "startup_fields": [["listen", "0.0.0.0:1"]], "template": "/t", "launcher_endpoint": "x:1",
+        "step_us": 3000})");
+    EXPECT_EQ(c.stepNs, 3'000'000);
+    EXPECT_THROW((void) nl::parseNullConfig(R"({"step_us": 3000, "stepus": 1})"), std::invalid_argument);
+}
+
 TEST(NullConfig, RangesMatchTheSinFlags)
 {
     EXPECT_EQ(nl::parseNullConfig(R"({"step_us": 10000000})").stepNs, 10'000'000'000LL);

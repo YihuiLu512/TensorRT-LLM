@@ -42,7 +42,8 @@
 //!
 //! N (steps per request) comes from each request's stopping.max_tokens, as in S-IN. Test-only key (no S-IN flag):
 //! fault: {"dead_after_items": K}: once K events have been handed over, on_engine_dead is called and no further
-//! event is produced. Unknown keys are rejected.
+//! event is produced. The keys the host writes into every adapter's config (template, launcher_endpoint, parent_pid,
+//! log_level, inject, segtime, git_sha, startup_fields) are ignored; any other unknown key is rejected.
 
 #include "tensorrt_llm/openengine_host/oehost_adapter.hpp"
 
