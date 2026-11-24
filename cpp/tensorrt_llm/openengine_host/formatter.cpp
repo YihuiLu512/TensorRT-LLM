@@ -46,14 +46,6 @@ std::string finishReasonText(std::int32_t value)
     return std::to_string(value);
 }
 
-void fillUsage(oe::Usage& usage, UsageCounts const& counts)
-{
-    usage.set_prompt_tokens(counts.promptTokens);
-    usage.set_completion_tokens(counts.completionTokens);
-    usage.set_total_tokens(counts.promptTokens + counts.completionTokens);
-    usage.set_cached_prompt_tokens(counts.cachedTokens);
-}
-
 nlohmann::json const& requireKey(nlohmann::json const& object, char const* key, char const* where)
 {
     if (!object.is_object() || !object.contains(key))
@@ -123,77 +115,65 @@ FormatParams deriveFormatParams(oe::GenerateRequest const& request, FormatDefaul
     return p;
 }
 
-oe::GenerateResponse makeErrorResponse(std::string const& requestId, std::string const& message,
-    UsageCounts const& usage, oe::ErrorCode code, bool retryable)
-{
-    oe::GenerateResponse r;
-    r.set_request_id(requestId);
-    auto* error = r.mutable_error();
-    error->set_code(code);
-    error->set_message(message);
-    error->set_retryable(retryable);
-    fillUsage(*r.mutable_usage(), usage);
-    return r;
-}
-
-StreamFormatter::StreamFormatter(FormatParams params)
+TrtllmEventizer::TrtllmEventizer(FormatParams params)
     : mParams(std::move(params))
 {
 }
 
-UsageCounts StreamFormatter::usage() const
-{
-    return UsageCounts{mParams.promptTokens, static_cast<std::uint32_t>(mTokens.size()), mCachedTokens};
-}
-
-FormatParams const& StreamFormatter::getParams() const noexcept
+FormatParams const& TrtllmEventizer::getParams() const noexcept
 {
     return mParams;
 }
 
-bool StreamFormatter::isTerminal() const noexcept
+bool TrtllmEventizer::isTerminal() const noexcept
 {
     return mTerminal;
 }
 
-std::vector<std::int32_t> const& StreamFormatter::getTokens() const noexcept
+std::vector<std::int32_t> const& TrtllmEventizer::getTokens() const noexcept
 {
     return mTokens;
 }
 
-void StreamFormatter::fail(std::string const& message, Output& out)
+void TrtllmEventizer::fail(std::string message, Event& event)
 {
     // The servicer's "failed after acceptance" branch: abort the engine request, then one INTERNAL error event.
-    out.messages.push_back(makeErrorResponse(mParams.requestId, message, usage()));
-    out.terminal = true;
-    out.abortEngine = true;
+    event.finish = OEH_FINISH_ERROR;
+    event.errorMessage = std::move(message);
+    event.terminal = true;
+    event.tokenCount = 0;
+    event.cachedTokens = mCachedTokens;
+    event.completionTokens = static_cast<std::uint32_t>(mTokens.size());
     mTerminal = true;
 }
 
-void StreamFormatter::format(ResponseItem const& item, Output& out)
+bool TrtllmEventizer::process(ResponseItem const& item, Event& event)
 {
+    event = Event{};
     if (mTerminal)
     {
-        return;
+        return false;
     }
     if (item.kind == ResponseItem::Kind::kError)
     {
         // ErrorResponse / LlmResponse.error_msg: _handle_background_error raises RequestError(error_msg) and the
         // servicer reports str(error).
-        fail(item.errorMessage, out);
-        return;
+        event.hostDecodeError = item.hostDecodeError;
+        fail(item.errorMessage, event);
+        return true;
     }
-    formatResult(item, out);
+    processResult(item, event);
+    return true;
 }
 
-void StreamFormatter::formatResult(ResponseItem const& item, Output& out)
+void TrtllmEventizer::processResult(ResponseItem const& item, Event& event)
 {
     // GenerationResult._handle_response: cached_tokens is overwritten by every response.
     mCachedTokens = item.cachedTokens;
     auto const& result = item.result;
     if (result.outputTokenIds.empty())
     {
-        fail("list index out of range", out); // output_token_ids[0] on an empty list
+        fail("list index out of range", event); // output_token_ids[0] on an empty list
         return;
     }
     auto const& newTokens = result.outputTokenIds.front();
@@ -213,7 +193,7 @@ void StreamFormatter::formatResult(ResponseItem const& item, Output& out)
     {
         if (!hasReason)
         {
-            fail("list index out of range", out); // finish_reasons[0] on an empty list
+            fail("list index out of range", event); // finish_reasons[0] on an empty list
             return;
         }
         switch (static_cast<FinishReason>(reason))
@@ -238,65 +218,107 @@ void StreamFormatter::formatResult(ResponseItem const& item, Output& out)
         case FinishReason::kLength: mFinish = Finish::kLength; break;
         case FinishReason::kTimedOut: mFinish = Finish::kTimeout; break;
         case FinishReason::kCancelled: break;
-        default: fail("Unknown finish reason: " + finishReasonText(reason), out); return;
+        default: fail("Unknown finish reason: " + finishReasonText(reason), event); return;
         }
     }
 
     // _format_result, token event: holdback is 0 (no stop strings), text is empty (no detokenization).
     std::size_t const sent = std::min(mSentTokens, mTokens.size());
-    if (sent < mTokens.size())
-    {
-        oe::GenerateResponse r;
-        r.set_request_id(mParams.requestId);
-        auto* token = r.mutable_token();
-        token->set_output_index(0);
-        for (std::size_t i = sent; i < mTokens.size(); ++i)
-        {
-            token->add_tokens()->set_token_id(static_cast<std::uint32_t>(mTokens[i]));
-        }
-        out.messages.push_back(std::move(r));
-    }
+    event.tokenBegin = sent;
+    event.tokenCount = static_cast<std::uint32_t>(mTokens.size() - sent);
     mSentTokens = mTokens.size();
+    event.cachedTokens = mCachedTokens;
+    event.completionTokens = static_cast<std::uint32_t>(mTokens.size());
 
-    // Finished event: once, with usage (n = 1, so the first finished output is the last one).
+    // Finished event: once (n = 1, so the first finished output is the last one).
     if (mFinish != Finish::kNone && !mFinishedSent)
     {
         mFinishedSent = true;
-        oe::GenerateResponse r;
-        r.set_request_id(mParams.requestId);
-        auto* finished = r.mutable_finished();
-        finished->set_output_index(0);
         switch (mFinish)
         {
         case Finish::kStop:
-            finished->set_reason(oe::FINISH_REASON_STOP);
+            event.finish = OEH_FINISH_STOP;
             if (mStopReason)
             {
-                finished->mutable_stop_match()->set_stop_token_id(static_cast<std::uint32_t>(*mStopReason));
+                event.stopKind = OEH_STOP_TOKEN;
+                event.stopToken = *mStopReason;
             }
             else if (mParams.endId)
             {
-                finished->mutable_stop_match()->set_eos_token_id(static_cast<std::uint32_t>(*mParams.endId));
+                event.stopKind = OEH_STOP_EOS;
+                event.stopToken = *mParams.endId;
             }
             break;
-        case Finish::kLength: finished->set_reason(oe::FINISH_REASON_LENGTH); break;
-        case Finish::kCancelled: finished->set_reason(oe::FINISH_REASON_CANCELLED); break;
-        case Finish::kTimeout:
-            finished->set_reason(oe::FINISH_REASON_CANCELLED);
-            finished->set_message("generation timed out");
-            break;
+        case Finish::kLength: event.finish = OEH_FINISH_LENGTH; break;
+        case Finish::kCancelled: event.finish = OEH_FINISH_CANCELLED; break;
+        case Finish::kTimeout: event.finish = OEH_FINISH_TIMEOUT; break;
         case Finish::kNone: break;
         }
-        fillUsage(*r.mutable_usage(), usage());
-        out.messages.push_back(std::move(r));
     }
 
     // Servicer loop: result.finished (= LlmResult.is_final) ends the stream.
     if (item.isFinal)
     {
-        out.terminal = true;
+        event.terminal = true;
         mTerminal = true;
     }
+}
+
+EngineEvent toEngineEvent(TrtllmEventizer const& eventizer, TrtllmEventizer::Event const& event, std::uint64_t handle)
+{
+    EngineEvent e;
+    e.handle = handle;
+    e.tokens = event.tokenCount > 0 ? eventizer.getTokens().data() + event.tokenBegin : nullptr;
+    e.tokenCount = event.tokenCount;
+    e.finish = event.finish;
+    e.stopKind = event.stopKind;
+    e.stopToken = event.stopToken;
+    e.cachedTokens = event.cachedTokens;
+    e.terminal = event.terminal;
+    e.completionTokens = event.completionTokens;
+    if (event.finish == OEH_FINISH_ERROR)
+    {
+        e.errorCode = openengine::v1::ERROR_CODE_INTERNAL;
+        e.errorFlags = event.hostDecodeError ? OEH_ERR_HOST_DECODE : 0;
+        e.errorMessage = &event.errorMessage;
+    }
+    return e;
+}
+
+StreamFormatter::StreamFormatter(FormatParams params)
+    : mEventizer(params)
+    , mFormatter(static_cast<StreamParams const&>(params))
+{
+}
+
+void StreamFormatter::format(ResponseItem const& item, Output& out)
+{
+    TrtllmEventizer::Event event;
+    if (!mEventizer.process(item, event))
+    {
+        return;
+    }
+    mFormatter.format(toEngineEvent(mEventizer, event, 0), out);
+}
+
+UsageCounts StreamFormatter::usage() const
+{
+    return mFormatter.usage();
+}
+
+FormatParams const& StreamFormatter::getParams() const noexcept
+{
+    return mEventizer.getParams();
+}
+
+bool StreamFormatter::isTerminal() const noexcept
+{
+    return mEventizer.isTerminal();
+}
+
+std::vector<std::int32_t> const& StreamFormatter::getTokens() const noexcept
+{
+    return mEventizer.getTokens();
 }
 
 } // namespace tensorrt_llm::oehost

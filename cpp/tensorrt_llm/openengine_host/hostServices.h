@@ -18,7 +18,7 @@
 #pragma once
 
 //! External gRPC surface of trtllm-openengine-host: grpc.health.v1, openengine.v1.Inference and
-//! openengine.v1.Control. Generate is served by a GenerateRuntime and Control by a ControlPlane (control.h); without
+//! openengine.v1.Control. Generate is served by a CoreRuntime and Control by a ControlPlane (control.h); without
 //! one, the corresponding methods answer UNIMPLEMENTED.
 
 #include <chrono>
@@ -35,14 +35,14 @@ class Service;
 namespace tensorrt_llm::oehost
 {
 
-class GenerateRuntime;
+class CoreRuntime;
 
 class HostServices
 {
 public:
     //! generate serves Inference.Generate and control serves openengine.v1.Control (both must outlive the server);
     //! nullptr answers UNIMPLEMENTED.
-    explicit HostServices(GenerateRuntime* generate = nullptr, grpc::Service* control = nullptr);
+    explicit HostServices(CoreRuntime* generate = nullptr, grpc::Service* control = nullptr);
     HostServices(HostServices const&) = delete;
     HostServices& operator=(HostServices const&) = delete;
     ~HostServices();

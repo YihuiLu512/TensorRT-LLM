@@ -25,6 +25,8 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -51,10 +53,18 @@ struct StartupValidationResult
     }
 };
 
-//! Validates every request of jsonl against the launcher at launcherEndpoint. deadline bounds the whole run; each call
+//! One blocking ValidateRequestBytes call to the launcher: serialized request in, the call's gRPC status code out
+//! (0: OK, reply holds the serialized response; otherwise error holds the message). deadlineUnixNs bounds the call.
+using ValidateCall = std::function<int(
+    std::string const& request, std::int64_t deadlineUnixNs, std::string& reply, std::string& error)>;
+
+//! The full method name of ValidateRequestBytes (for a generic unary call).
+inline constexpr char const* kValidateRequestBytesMethod = "/trtllm.private.v1.CppHostSupport/ValidateRequestBytes";
+
+//! Validates every request of jsonl against the launcher through call. deadline bounds the whole run; each call
 //! gets at most callTimeout. Throws std::runtime_error for a malformed jsonl line.
 [[nodiscard]] StartupValidationResult validateWithLauncher(RequestBuilder const& builder, HmacFrame const& frame,
-    std::string const& launcherEndpoint, std::string const& jsonl,
+    ValidateCall const& call, std::string const& jsonl,
     std::chrono::milliseconds callTimeout = std::chrono::milliseconds{30000},
     std::chrono::milliseconds deadline = std::chrono::milliseconds{120000});
 

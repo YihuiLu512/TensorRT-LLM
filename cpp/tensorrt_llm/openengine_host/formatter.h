@@ -17,11 +17,16 @@
 
 #pragma once
 
-//! Per-request formatting of rank0 responses into openengine.v1.GenerateResponse messages, matching the Python host
-//! for profile v1 (n = 1, no logprobs, no stop strings, no detokenization): GenerationResult._handle_sequence
-//! (tensorrt_llm/executor/result.py) followed by _format_result (grpc/openengine/streaming.py) and the helpers in
-//! grpc/openengine/formatting.py.
+//! TRT-LLM side of response formatting, matching the Python host for profile v1 (n = 1, no logprobs, no stop strings,
+//! no detokenization): GenerationResult._handle_sequence (tensorrt_llm/executor/result.py) followed by _format_result
+//! (grpc/openengine/streaming.py) and the helpers in grpc/openengine/formatting.py.
+//!
+//! TrtllmEventizer turns rank0 response items into engine events (oehost_adapter.h): finish reasons, stop token
+//! trimming and error classification are decided here; the core's EventFormatter (eventFormatter.h) builds the
+//! OpenEngine messages. StreamFormatter chains the two in one object.
 
+#include "tensorrt_llm/openengine_host/eventFormatter.h"
+#include "tensorrt_llm/openengine_host/formatParams.h"
 #include "tensorrt_llm/openengine_host/responseDecoder.h"
 
 #include "openengine/v1/error.pb.h"
@@ -48,50 +53,35 @@ struct FormatDefaults
     [[nodiscard]] static FormatDefaults fromTemplateFields(std::string_view fieldsJson);
 };
 
-//! What the formatter needs to know about one request.
-struct FormatParams
-{
-    std::string requestId;                  //!< GenerateRequest.request_id, echoed in every response.
-    std::uint32_t promptTokens = 0;         //!< len(prompt_token_ids).
-    std::optional<std::int64_t> endId;      //!< SamplingParams.end_id.
-    std::vector<std::int64_t> stopTokenIds; //!< SamplingParams.stop_token_ids after _setup (R4 merge).
-    bool includeStopInOutput = false;       //!< SamplingParams.include_stop_str_in_output.
-};
-
 //! The SamplingParams values the Python host derives for a token-id request: stop_token_ids = the request's stop
 //! token ids in order (not deduplicated), then each generation_config eos id that is not end_id and not yet in the
 //! list; include_stop_str_in_output = the request's value when set, the template's otherwise.
 [[nodiscard]] FormatParams deriveFormatParams(openengine::v1::GenerateRequest const& request, FormatDefaults const& d);
 
-struct UsageCounts
-{
-    std::uint32_t promptTokens = 0;
-    std::uint32_t completionTokens = 0;
-    std::uint32_t cachedTokens = 0;
-};
-
-//! Builds an EngineError event with usage, as _engine_error_response does.
-[[nodiscard]] openengine::v1::GenerateResponse makeErrorResponse(std::string const& requestId,
-    std::string const& message, UsageCounts const& usage,
-    openengine::v1::ErrorCode code = openengine::v1::ERROR_CODE_INTERNAL, bool retryable = false);
-
-//! Formatting state of one request; not thread-safe.
-class StreamFormatter
+//! The TRT-LLM half of the formatting state of one request; not thread-safe.
+class TrtllmEventizer
 {
 public:
-    struct Output
+    //! The event of one response item. Its tokens are tokens()[tokenBegin, tokenBegin + tokenCount).
+    struct Event
     {
-        std::vector<openengine::v1::GenerateResponse> messages;
-        bool terminal = false;    //!< The request is finished (final result or error): end the stream after these.
-        bool abortEngine = false; //!< The Python host would abort the engine request here (it may still run).
+        std::size_t tokenBegin = 0;
+        std::uint32_t tokenCount = 0;
+        std::uint8_t finish = OEH_FINISH_NONE; //!< Set on the event that reports the finish (once per request).
+        std::uint8_t stopKind = OEH_STOP_NONE;
+        std::int64_t stopToken = -1;
+        std::uint32_t cachedTokens = 0;
+        std::uint32_t completionTokens = 0;
+        bool terminal = false;
+        std::string errorMessage;     //!< finish == OEH_FINISH_ERROR.
+        bool hostDecodeError = false; //!< finish == OEH_FINISH_ERROR for an element the host could not interpret.
     };
 
-    explicit StreamFormatter(FormatParams params);
+    explicit TrtllmEventizer(FormatParams params);
 
-    //! Formats one response item; appends to out. After a terminal output every further call is ignored.
-    void format(ResponseItem const& item, Output& out);
+    //! The event of item. false (and no event) once the request is terminal.
+    bool process(ResponseItem const& item, Event& event);
 
-    [[nodiscard]] UsageCounts usage() const;
     [[nodiscard]] FormatParams const& getParams() const noexcept;
     [[nodiscard]] bool isTerminal() const noexcept;
     //! Accumulated output tokens after stop-word trimming (what usage.completion_tokens counts).
@@ -107,8 +97,8 @@ private:
         kTimeout,
     };
 
-    void formatResult(ResponseItem const& item, Output& out);
-    void fail(std::string const& message, Output& out);
+    void processResult(ResponseItem const& item, Event& event);
+    void fail(std::string message, Event& event);
 
     FormatParams mParams;
     std::vector<std::int32_t> mTokens;
@@ -119,5 +109,31 @@ private:
     bool mFinishedSent = false;
     bool mTerminal = false;
 };
+
+//! TrtllmEventizer followed by the core's EventFormatter: rank0 response items -> GenerateResponse messages.
+class StreamFormatter
+{
+public:
+    using Output = EventFormatter::Output;
+
+    explicit StreamFormatter(FormatParams params);
+
+    //! Formats one response item; appends to out. After a terminal output every further call is ignored.
+    void format(ResponseItem const& item, Output& out);
+
+    [[nodiscard]] UsageCounts usage() const;
+    [[nodiscard]] FormatParams const& getParams() const noexcept;
+    [[nodiscard]] bool isTerminal() const noexcept;
+    //! Accumulated output tokens after stop-word trimming (what usage.completion_tokens counts).
+    [[nodiscard]] std::vector<std::int32_t> const& getTokens() const noexcept;
+
+private:
+    TrtllmEventizer mEventizer;
+    EventFormatter mFormatter;
+};
+
+//! The core's view of an eventizer event (tokens point into eventizer.getTokens()).
+[[nodiscard]] EngineEvent toEngineEvent(
+    TrtllmEventizer const& eventizer, TrtllmEventizer::Event const& event, std::uint64_t handle);
 
 } // namespace tensorrt_llm::oehost

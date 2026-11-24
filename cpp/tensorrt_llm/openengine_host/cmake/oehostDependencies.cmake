@@ -280,6 +280,14 @@ function(oehost_generate_protos target)
   target_include_directories(${target} SYSTEM PUBLIC ${_gen})
   target_link_libraries(${target} PUBLIC ${OEHOST_GRPCPP} ${OEHOST_PROTOBUF})
   set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  # Messages only (no gRPC stubs, no gRPC library), for engine adapters: an
+  # adapter shared object does not link gRPC (oehost_adapter.h).
+  set(_msg_srcs ${_srcs})
+  list(FILTER _msg_srcs EXCLUDE REGEX "\\.grpc\\.pb\\.cc$")
+  add_library(${target}_msgs STATIC ${_msg_srcs})
+  target_include_directories(${target}_msgs SYSTEM PUBLIC ${_gen})
+  target_link_libraries(${target}_msgs PUBLIC ${OEHOST_PROTOBUF})
+  set_target_properties(${target}_msgs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endfunction()
 
 # Standalone builds: googletest from fetch_content.json and an add_tllm_gtest

@@ -23,10 +23,6 @@
 #include "openengine/v1/generation.pb.h"
 #include "trtllm/private/v1/cpp_host_support.pb.h"
 
-#include <grpcpp/grpcpp.h>
-#include <grpcpp/impl/client_unary_call.h>
-#include <grpcpp/impl/proto_utils.h>
-#include <grpcpp/impl/rpc_method.h>
 #include <nlohmann/json.hpp>
 
 #include <sstream>
@@ -43,9 +39,8 @@ namespace
 
 namespace priv = trtllm::private_::v1;
 
-//! Called the way generated stubs call a unary method: grpc_cpp_plugin emits `namespace trtllm::private` for this
+//! Called as a generic unary method (ValidateCall): grpc_cpp_plugin emits `namespace trtllm::private` for this
 //! package, which does not compile, so only the message classes are generated.
-constexpr char const* kValidateRequestBytesMethod = "/trtllm.private.v1.CppHostSupport/ValidateRequestBytes";
 using Verdict = priv::ValidateRequestBytesResponse;
 
 std::string describeDifferences(priv::ValidateRequestBytesResponse const& r)
@@ -119,12 +114,9 @@ std::string base64Decode(std::string const& text)
 }
 
 StartupValidationResult validateWithLauncher(RequestBuilder const& builder, HmacFrame const& frame,
-    std::string const& launcherEndpoint, std::string const& jsonl, std::chrono::milliseconds callTimeout,
+    ValidateCall const& validate, std::string const& jsonl, std::chrono::milliseconds callTimeout,
     std::chrono::milliseconds deadline)
 {
-    auto const channel = grpc::CreateChannel(launcherEndpoint, grpc::InsecureChannelCredentials());
-    grpc::internal::RpcMethod const validateMethod(
-        kValidateRequestBytesMethod, grpc::internal::RpcMethod::NORMAL_RPC, channel);
     auto const end = std::chrono::system_clock::now() + deadline;
     StartupValidationResult result;
     std::istringstream lines(jsonl);
@@ -158,16 +150,21 @@ StartupValidationResult validateWithLauncher(RequestBuilder const& builder, Hmac
         {
             call.set_frame(frame.seal(built.frame));
         }
-        grpc::ClientContext ctx;
-        ctx.set_deadline(std::min(end, std::chrono::system_clock::now() + callTimeout));
+        auto const callDeadline = std::min(end, std::chrono::system_clock::now() + callTimeout);
         priv::ValidateRequestBytesResponse response;
-        auto const status = grpc::internal::BlockingUnaryCall<priv::ValidateRequestBytesRequest,
-            priv::ValidateRequestBytesResponse, google::protobuf::MessageLite, google::protobuf::MessageLite>(
-            channel.get(), validateMethod, &ctx, call, &response);
-        if (!status.ok())
+        std::string reply;
+        std::string error;
+        int code = validate(call.SerializeAsString(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(callDeadline.time_since_epoch()).count(), reply,
+            error);
+        if (code == 0 && !response.ParseFromString(reply))
         {
-            result.failures.push_back(name + ": ValidateRequestBytes failed (" + std::to_string(status.error_code())
-                + "): " + status.error_message());
+            code = 13; // INTERNAL, as a client stub reports an unparsable reply
+            error = "the ValidateRequestBytes reply could not be parsed";
+        }
+        if (code != 0)
+        {
+            result.failures.push_back(name + ": ValidateRequestBytes failed (" + std::to_string(code) + "): " + error);
             if (std::chrono::system_clock::now() >= end)
             {
                 result.failures.push_back("deadline reached after " + std::to_string(result.total) + " requests");

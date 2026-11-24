@@ -52,10 +52,16 @@ struct CliOptions
     bool segTime = false;                //!< --segtime: segment timers on (also TLLM_D1_SEGTIME=1).
     LogLevel logLevel = LogLevel::kInfo; //!< --log-level error|warning|info|debug.
     bool help = false;                   //!< --help.
+    std::string
+        adapterPath;   //!< --adapter PATH: the engine adapter (default: libtrtllm_oeh_adapter.so beside the binary).
+    std::string
+        adapterConfig; //!< --adapter-config JSON|PATH: the adapter's configuration (inline JSON object or file).
+    std::string readyFile; //!< --ready-file PATH: written with the port once the host serves.
+    std::string statsDump; //!< --stats-dump PATH: final counters (JSON) written at exit.
 };
 
 //! Parses argv (both "--opt value" and "--opt=value"). Throws CliError on unknown options, missing values or
-//! out-of-range numbers; --listen is required unless --help is given.
+//! out-of-range numbers; --listen (or --port N, which listens on 0.0.0.0:N) is required unless --help is given.
 [[nodiscard]] CliOptions parseCli(std::vector<std::string> const& args);
 
 [[nodiscard]] std::string cliUsage();

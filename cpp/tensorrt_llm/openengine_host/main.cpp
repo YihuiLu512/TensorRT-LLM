@@ -15,31 +15,28 @@
  * limitations under the License.
  */
 
-//! trtllm-openengine-host: attaches to rank0 as multi-frontend frontend TLLM_EXECUTOR_FRONTEND_ID and serves
-//! OpenEngine over gRPC. Startup: attach info -> injection config -> libtensorrt_llm Result codec check -> template
-//! bundle -> ZeroMQ sockets -> request validation against the launcher -> external port -> launcher supervision ->
-//! self-report -> Health SERVING -> 'R' on TLLM_FRONTEND_READY_FD. Any failure before READY exits non-zero with the
-//! reason on stderr; the launcher then fails the whole group. Shutdown (SIGTERM, the engine's lane sentinel, or the
-//! launcher gone): Health NOT_SERVING, cancel every in-flight request and wait for its terminal event, stop the
-//! server, close the sockets. The host never sends the engine shutdown sentinel.
+//! trtllm-openengine-host: the engine host core. It serves OpenEngine over gRPC and drives one engine adapter
+//! (oehost_adapter.h) loaded from a shared object: --adapter PATH, by default libtrtllm_oeh_adapter.so beside this
+//! binary (the TRT-LLM adapter, which attaches to rank0 as multi-frontend frontend TLLM_EXECUTOR_FRONTEND_ID).
+//! Startup: command line -> injection config -> load the adapter (adapter_loaded) -> adapter start (TRT-LLM: attach
+//! info, result codec check, template bundle, ZeroMQ sockets, request validation against the launcher, launcher
+//! supervision) -> external port -> self-report -> Health SERVING -> adapter on_serving (TRT-LLM: 'R' on
+//! TLLM_FRONTEND_READY_FD) -> --ready-file. Any failure before READY exits non-zero with the reason in the log.
+//! Shutdown (SIGTERM, the engine gone, or the engine side lost): Health NOT_SERVING, cancel every in-flight request
+//! and wait for its terminal event, quiesce the adapter, stop the server, stop the adapter. The host never sends the
+//! engine shutdown sentinel.
 
-#include "tensorrt_llm/openengine_host/attach.h"
+#include "tensorrt_llm/openengine_host/adapterLoader.h"
+#include "tensorrt_llm/openengine_host/capability.h"
 #include "tensorrt_llm/openengine_host/cliOptions.h"
-#include "tensorrt_llm/openengine_host/control.h"
+#include "tensorrt_llm/openengine_host/coreControl.h"
+#include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/diag.h"
-#include "tensorrt_llm/openengine_host/formatter.h"
-#include "tensorrt_llm/openengine_host/generateReactor.h"
 #include "tensorrt_llm/openengine_host/hmacFrame.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
+#include "tensorrt_llm/openengine_host/hostServiceTable.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
-#include "tensorrt_llm/openengine_host/ipcChannel.h"
-#include "tensorrt_llm/openengine_host/requestBuilder.h"
-#include "tensorrt_llm/openengine_host/responseDecoder.h"
-#include "tensorrt_llm/openengine_host/resultCodec.h"
 #include "tensorrt_llm/openengine_host/segTime.h"
-#include "tensorrt_llm/openengine_host/startupValidation.h"
-
-#include "openengine/v1/generation.pb.h"
 
 #include <grpc/grpc.h>
 #include <nlohmann/json.hpp>
@@ -52,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <pthread.h>
 #include <sstream>
 #include <string_view>
@@ -73,14 +71,15 @@ namespace
 {
 
 constexpr int kExitUsage = 2;
-constexpr int kExitAttach = 3;
 constexpr int kExitStartup = 4;
-constexpr int kExitLauncherGone = 5;
 constexpr std::chrono::milliseconds kDrainGrace{3000};
-constexpr std::chrono::milliseconds kIpcFlushGrace{500};
 constexpr std::chrono::milliseconds kServerGrace{1000};
-constexpr char const* kFieldsFile = "fields.json";
-constexpr std::size_t kMaxFailuresLogged = 5;
+constexpr char const* kDefaultAdapter = "libtrtllm_oeh_adapter.so";
+
+std::string bytesText(oeh_bytes b)
+{
+    return b.data != nullptr ? std::string(reinterpret_cast<char const*>(b.data), b.len) : std::string();
+}
 
 void requestShutdown()
 {
@@ -99,8 +98,20 @@ std::string readFile(std::filesystem::path const& path)
     return os.str();
 }
 
+char const* logLevelName(LogLevel level)
+{
+    switch (level)
+    {
+    case LogLevel::kError: return "error";
+    case LogLevel::kWarning: return "warning";
+    case LogLevel::kInfo: return "info";
+    case LogLevel::kDebug:
+    default: return "debug";
+    }
+}
+
 //! The Generate configuration; TLLM_D1_STALL_TIMEOUT_MS overrides the 30 s stall timeout and
-//! TLLM_D1_DEBUG_DROP_CANCELS=1 keeps cancellations from reaching rank0 (tests only).
+//! TLLM_D1_DEBUG_DROP_CANCELS=1 keeps cancellations from reaching the engine (tests only).
 oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
 {
     oeh::GenerateConfig c;
@@ -121,37 +132,70 @@ oeh::GenerateConfig generateConfig(oeh::CliOptions const& o)
     return c;
 }
 
-//! The request set of the startup validation: TLLM_D1_STARTUP_REQUESTS (a jsonl path, tests) or the built-in one.
-std::string startupRequests()
+//! The adapter's configuration: what the host knows (TRT-LLM adapter keys from the original command line, log
+//! level, injection, segment timing, startup log fields), overridden key by key by --adapter-config (inline JSON
+//! object, or the path of a file holding one).
+std::string adapterConfig(oeh::CliOptions const& o, bool inject, bool segtime, pid_t parent)
 {
-    if (char const* v = std::getenv("TLLM_D1_STARTUP_REQUESTS"); v != nullptr && *v != '\0')
+    nlohmann::json c = nlohmann::json::object();
+    if (!o.templatePath.empty())
     {
-        logEvent(LogLevel::kWarning, "startup_requests_override", {{"path", v}});
-        return readFile(v);
+        c["template"] = o.templatePath;
     }
-    return oeh::builtinStartupRequests();
+    if (!o.launcherEndpoint.empty())
+    {
+        c["launcher_endpoint"] = o.launcherEndpoint;
+    }
+    c["parent_pid"] = parent;
+    c["log_level"] = logLevelName(o.logLevel);
+    c["inject"] = inject;
+    c["segtime"] = segtime;
+    c["git_sha"] = OEHOST_GIT_SHA;
+    c["startup_fields"] = nlohmann::json::array({{"listen", o.listen}, {"launcher_endpoint", o.launcherEndpoint},
+        {"template", o.templatePath}, {"grpc_threads", std::to_string(o.grpcThreads)},
+        {"dispatch_threads", std::to_string(o.dispatchThreads)}, {"max_inflight", std::to_string(o.maxInflight)},
+        {"coalesce_on_backlog", o.coalesceOnBacklog ? "true" : "false"},
+        {"coalesce_max_tokens", std::to_string(o.coalesceMaxTokens)}, {"diag_out", o.diagOut}});
+    if (!o.adapterConfig.empty())
+    {
+        auto const first = o.adapterConfig.find_first_not_of(" \t\r\n");
+        auto const text
+            = first != std::string::npos && o.adapterConfig[first] == '{' ? o.adapterConfig : readFile(o.adapterConfig);
+        auto const user = nlohmann::json::parse(text);
+        if (!user.is_object())
+        {
+            throw std::runtime_error("--adapter-config must be a JSON object");
+        }
+        c.update(user);
+    }
+    return c.dump();
 }
 
-oeh::FormatParams formatParams(oeh::DerivedParams const& d)
+//! The adapter's stats of kind (a JSON object); an empty object when it has none or they do not parse.
+nlohmann::json adapterStats(oeh_adapter const* adapter, int kind)
 {
-    oeh::FormatParams p;
-    p.promptTokens = d.promptTokens;
-    if (d.endId >= 0)
+    if (adapter == nullptr || adapter->stats == nullptr)
     {
-        p.endId = d.endId;
+        return nlohmann::json::object();
     }
-    p.stopTokenIds = d.stopTokenIds;
-    p.includeStopInOutput = d.includeStopStrInOutput;
-    return p;
+    oeh_bytes json{};
+    if (adapter->stats(adapter->self, kind, &json) != 0)
+    {
+        return nlohmann::json::object();
+    }
+    auto parsed = nlohmann::json::parse(
+        std::string_view(reinterpret_cast<char const*>(json.data), json.data != nullptr ? json.len : 0), nullptr,
+        false);
+    if (adapter->release != nullptr)
+    {
+        adapter->release(adapter->self, json);
+    }
+    return parsed.is_object() ? parsed : nlohmann::json::object();
 }
 
-void logCounters(oeh::IpcCounters const& c, oeh::GenerateCounters const& g)
+void logCounters(oeh::GenerateCounters const& g)
 {
     auto n = [](std::atomic<std::uint64_t> const& a) { return std::to_string(a.load()); };
-    logEvent(LogLevel::kInfo, "ipc_counters",
-        {{"submitted", n(c.requestsSubmitted)}, {"refused", n(c.requestsRefused)}, {"sent", n(c.framesSent)},
-            {"received", n(c.framesReceived)}, {"bad_hmac", n(c.badHmac)}, {"decode_errors", n(c.decodeErrors)},
-            {"sentinels", n(c.sentinels)}, {"batches", n(g.hf)}});
     logEvent(LogLevel::kInfo, "generate_counters",
         {{"received", n(g.received)}, {"accepted", n(g.accepted)}, {"hr", n(g.hr)}, {"hf", n(g.hf)}, {"hd", n(g.hd)},
             {"hs", n(g.hs)}, {"rejected", n(g.rejected)}, {"completed", n(g.completed)},
@@ -166,8 +210,17 @@ void logCounters(oeh::IpcCounters const& c, oeh::GenerateCounters const& g)
             {"coalesced", n(g.coalesced)}});
 }
 
-nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, int port,
-    oeh::ControlPlane const& control, oeh::InjectConfig const& inject, std::string const& templateModel)
+//! The self-report sample: the core's part, the health state, and the adapter's part (OEH_STATS_SAMPLE) merged in.
+nlohmann::json sample(oeh::CoreRuntime const* generate, oeh::CoreControl const& control, oeh_adapter const* adapter)
+{
+    auto j = oeh::sampleCore(generate);
+    j["health"] = {{"serving", control.state().serving}};
+    oeh::mergeJson(j, adapterStats(adapter, OEH_STATS_SAMPLE));
+    return j;
+}
+
+nlohmann::json metaJson(oeh::CliOptions const& o, int port, oeh::CoreControl const& control,
+    oeh::InjectConfig const& inject, oeh::LoadedAdapter const& adapter, nlohmann::json const& adapterMeta)
 {
     nlohmann::json threads = nlohmann::json::array();
     for (auto const& [name, tid] : oeh::threadRegistry())
@@ -180,20 +233,48 @@ nlohmann::json metaJson(oeh::CliOptions const& o, oeh::AttachConfig const& a, in
         if (inject.busyNs[i] != 0)
         {
             injectJson[oeh::injectSiteName(static_cast<oeh::InjectSite>(i))]
-                = {{"mode", "busy"}, {"ns", inject.busyNs[i]}};
+                = {{"mode", inject.sleep[i] ? "sleep" : "busy"}, {"ns", inject.busyNs[i]}};
         }
     }
     auto build = oeh::buildInfo();
     build["git_sha"] = OEHOST_GIT_SHA;
     build["sanitize"] = OEHOST_SANITIZE_INFO;
-    return {{"schema", "d1-meta/1"}, {"binary", "trtllm-openengine-host"}, {"build", build},
+    nlohmann::json meta = {{"schema", "d1-meta/1"}, {"binary", "trtllm-openengine-host"}, {"build", build},
         {"git_sha", OEHOST_GIT_SHA}, {"sanitize", OEHOST_SANITIZE_INFO}, {"pid", ::getpid()}, {"ppid", ::getppid()},
-        {"frontend_id", a.frontendId}, {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint},
-        {"template", o.templatePath}, {"template_model", templateModel}, {"grpc_threads", o.grpcThreads},
-        {"dispatch_threads", o.dispatchThreads}, {"max_inflight", o.maxInflight},
+        {"listen", o.listen}, {"port", port}, {"launcher_endpoint", o.launcherEndpoint}, {"template", o.templatePath},
+        {"grpc_threads", o.grpcThreads}, {"dispatch_threads", o.dispatchThreads}, {"max_inflight", o.maxInflight},
         {"coalesce_on_backlog", o.coalesceOnBacklog}, {"coalesce_max_tokens", o.coalesceMaxTokens},
         {"inject", injectJson}, {"segtime", oeh::segTimeEnabled()}, {"control", control.describe()},
-        {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"}, {"threads", threads}};
+        {"profile", oeh::kCapabilityProfileName}, {"diag_jsonl", "diag.jsonl"}, {"threads", threads},
+        {"adapter", adapter.describe()}};
+    auto extra = adapterMeta;
+    extra.erase("generate_enabled");
+    extra.erase("probe_token_id");
+    extra.erase("probe_model");
+    oeh::mergeJson(meta, extra);
+    return meta;
+}
+
+//! --stats-dump: the final counters at exit (sample() plus k = hs_tokens / hs_token_msgs).
+void writeStatsDump(std::string const& path, nlohmann::json stats)
+{
+    auto const& counters = stats["counters"];
+    if (counters.is_object() && counters.value("hs_token_msgs", 0ULL) > 0)
+    {
+        stats["k"] = static_cast<double>(counters.value("hs_tokens", 0ULL))
+            / static_cast<double>(counters.value("hs_token_msgs", 0ULL));
+    }
+    else
+    {
+        stats["k"] = nullptr;
+    }
+    std::ofstream out(path + ".tmp", std::ios::binary | std::ios::trunc);
+    out << stats.dump(1) << "\n";
+    out.close();
+    std::error_code ec;
+    std::filesystem::rename(path + ".tmp", path, ec);
+    logEvent(ec ? LogLevel::kWarning : LogLevel::kInfo, "stats_dump",
+        {{"path", path}, {"ok", (!ec && out) ? "true" : "false"}});
 }
 
 } // namespace
@@ -254,37 +335,31 @@ int main(int argc, char** argv)
         return 0;
     }
     oeh::setLogLevel(opts.logLevel);
-
-    int readyFd = -1;
-    oeh::AttachConfig attach;
-    try
-    {
-        readyFd = oeh::takeReadyFd();
-        attach = oeh::attachConfigFromEnvironment();
-    }
-    catch (oeh::AttachError const& e)
-    {
-        logEvent(LogLevel::kError, "attach_config_invalid", {{"error", e.what()}});
-        return kExitAttach;
-    }
     pid_t const parent = ::getppid();
-    logEvent(LogLevel::kInfo, "startup",
-        {{"pid", std::to_string(::getpid())}, {"ppid", std::to_string(parent)}, {"git_sha", OEHOST_GIT_SHA},
-            {"frontend_id", std::to_string(attach.frontendId)}, {"request_addr", attach.requestAddr},
-            {"result_addr", attach.resultAddr()}, {"listen", opts.listen}, {"launcher_endpoint", opts.launcherEndpoint},
-            {"template", opts.templatePath}, {"grpc_threads", std::to_string(opts.grpcThreads)},
-            {"dispatch_threads", std::to_string(opts.dispatchThreads)},
-            {"max_inflight", std::to_string(opts.maxInflight)},
-            {"coalesce_on_backlog", opts.coalesceOnBacklog ? "true" : "false"},
-            {"coalesce_max_tokens", std::to_string(opts.coalesceMaxTokens)}, {"diag_out", opts.diagOut}});
 
-    std::atomic<bool> launcherGone{false};
+    std::atomic<bool> engineSideGone{false};
+    std::atomic<int> goneExitCode{0};
     int exitCode = 0;
+    // The host service table outlives the adapter; the adapter's table outlives everything that calls into it.
+    oeh::HostServiceTable hostTable;
+    oeh::LoadedAdapter adapter;
+
+    struct AdapterRelease
+    {
+        oeh::LoadedAdapter& adapter;
+
+        ~AdapterRelease()
+        {
+            oeh::releaseAdapter(adapter);
+        }
+    } adapterRelease{adapter};
+
     try
     {
         // Before any thread that reaches an injection point starts.
         auto const inject = oeh::configureInjectionFromEnvironment();
-        if (oeh::configureSegTimeFromEnvironment(opts.segTime))
+        bool const segtime = oeh::configureSegTimeFromEnvironment(opts.segTime);
+        if (segtime)
         {
             logEvent(LogLevel::kWarning, "segtime_enabled", {});
         }
@@ -292,155 +367,132 @@ int main(int argc, char** argv)
         {
             logEvent(LogLevel::kWarning, "inject_enabled",
                 {{"hs_ns", std::to_string(inject.busyNs[0])}, {"hd_ns", std::to_string(inject.busyNs[1])},
-                    {"hr_ns", std::to_string(inject.busyNs[2])}});
-        }
-        auto const codecBytes = oeh::probeResultCodec();
-        logEvent(LogLevel::kInfo, "result_codec_ok", {{"serialized_bytes", std::to_string(codecBytes)}});
-
-        // Template bundle (written by the launcher): request template, response class allowlist, model constants.
-        std::shared_ptr<oeh::RequestBuilder const> builder;
-        oeh::ResponseAllowlist allowlist = oeh::ResponseAllowlist::defaults();
-        std::string templateModel;
-        if (!opts.templatePath.empty())
-        {
-            if (!std::filesystem::is_directory(opts.templatePath))
-            {
-                throw std::runtime_error("--template " + opts.templatePath + " is not a directory");
-            }
-            builder = oeh::RequestBuilder::load(opts.templatePath);
-            auto const fields = readFile(std::filesystem::path(opts.templatePath) / kFieldsFile);
-            allowlist = oeh::ResponseAllowlist::fromTemplateFields(fields);
-            auto const parsed = nlohmann::json::parse(fields);
-            if (parsed.contains("template_request") && parsed["template_request"].contains("model"))
-            {
-                templateModel = parsed["template_request"]["model"].get<std::string>();
-            }
-            logEvent(LogLevel::kInfo, "template_loaded",
-                {{"path", opts.templatePath}, {"response_classes", std::to_string(allowlist.size())},
-                    {"model", templateModel}});
-        }
-        else
-        {
-            logEvent(LogLevel::kWarning, "no_template", {{"generate", "UNIMPLEMENTED"}});
+                    {"hr_ns", std::to_string(inject.busyNs[2])}, {"spec", oeh::injectSpecText(inject)}});
         }
 
-        oeh::IpcChannel* ipcForSubmit = nullptr;
-        oeh::RequestEncoder encoder;
-        if (builder)
+        auto const adapterPath = opts.adapterPath.empty() ? oeh::besideExecutable(kDefaultAdapter) : opts.adapterPath;
+        adapter = oeh::loadAdapter(adapterPath, adapterConfig(opts, inject.any(), segtime, parent), hostTable.get());
+        logEvent(LogLevel::kInfo, "adapter_loaded",
+            {{"path", adapter.path}, {"sha256", adapter.sha256}, {"name", adapter.name}, {"version", adapter.version},
+                {"abi_major", std::to_string(adapter.abiMajor)}, {"abi_minor", std::to_string(adapter.abiMinor)}});
+
+        oeh::CoreRuntime runtime(adapter.table, generateConfig(opts));
+
+        // Stops the adapter (its threads call into the runtime) before the runtime goes, on every exit path.
+        struct AdapterStop
         {
-            encoder.build = [builder](openengine::v1::GenerateRequest const& request, std::uint64_t clientId,
-                                oeh::RequestMetadata const& metadata)
+            oeh_adapter const* table;
+            bool done = false;
+
+            void operator()()
             {
-                auto built = builder->build(request, clientId, metadata);
-                if (!built.status.ok())
+                if (!done && table->stop != nullptr)
                 {
-                    return oeh::EngineRequest{std::move(built.status), {}, {}};
+                    table->stop(table->self);
                 }
-                return oeh::EngineRequest{std::move(built.status), std::move(built.frame), formatParams(built.derived)};
-            };
-            encoder.buildCancel = [builder](std::uint64_t clientId)
-            {
-                auto built = builder->buildCancel(clientId);
-                if (!built.status.ok())
-                {
-                    throw std::runtime_error("CancellingRequest: " + built.status.error_message());
-                }
-                return std::move(built.frame);
-            };
-        }
-        oeh::GenerateRuntime runtime(
-            std::move(encoder), oeh::ResponseDecoder(std::move(allowlist)),
-            [&ipcForSubmit](std::string pickle)
-            { return ipcForSubmit != nullptr && ipcForSubmit->submit(std::move(pickle)); },
-            generateConfig(opts));
-        oeh::GenerateRuntime* const generate = builder ? &runtime : nullptr;
+                done = true;
+            }
 
-        oeh::ControlConfig controlConfig;
-        controlConfig.launcherEndpoint = opts.launcherEndpoint;
-        controlConfig.probeModel = templateModel;
-        controlConfig.parentPid = parent;
-        oeh::ControlPlane control(controlConfig, generate,
-            [&launcherGone](std::string const&)
+            ~AdapterStop()
             {
-                launcherGone.store(true);
-                requestShutdown(); // D-05: NOT_SERVING is already published; the drain cancels what is in flight
-            });
-        oeh::IpcChannel ipc(
-            attach, [&runtime](oeh::pkl::Document&& batch) { runtime.onBatch(std::move(batch)); },
-            [&runtime, &control]
+                (*this)();
+            }
+        } adapterStop{adapter.table};
+
+        oeh::CoreControl control(oeh::CoreControlConfig{}, &runtime, oeh::adapterControl(adapter.table),
+            [&engineSideGone](std::string const&)
             {
-                runtime.onEngineDead();
-                control.onEngineDead();
-                requestShutdown();
+                engineSideGone.store(true);
+                requestShutdown(); // NOT_SERVING is already published; the drain cancels what is in flight
             });
+        oeh::EngineSideHooks hooks;
+        hooks.engineDead = [&control]
+        {
+            control.onEngineDead();
+            requestShutdown();
+        };
+        hooks.health = [&control](bool serving) { control.setEngineHealth(serving); };
+        hooks.gone = [&control, &goneExitCode](std::string const& reason, std::string const& message, int code)
+        {
+            goneExitCode.store(code);
+            control.markGone(reason, message);
+        };
+        runtime.setEngineSideHooks(std::move(hooks));
+
+        oeh_bytes err{};
+        int const started = adapter.table->start(adapter.table->self, runtime.sink(), &err);
+        if (started != 0)
+        {
+            std::string const why = bytesText(err);
+            if (started == kExitStartup)
+            {
+                logEvent(LogLevel::kError, "startup_failed", {{"error", why}});
+            }
+            else
+            {
+                logEvent(LogLevel::kError, "adapter_start_failed", {{"code", std::to_string(started)}, {"error", why}});
+            }
+            logEvent(LogLevel::kInfo, "exit", {{"code", std::to_string(started)}});
+            return started;
+        }
+        auto const adapterMeta = adapterStats(adapter.table, OEH_STATS_META);
+        bool const generateEnabled = adapterMeta.value("generate_enabled", true);
+        control.setProbe(adapterMeta.value("probe_model", std::string()),
+            adapterMeta.value("probe_token_id", static_cast<std::uint32_t>(1)));
+        oeh::CoreRuntime* const generate = generateEnabled ? &runtime : nullptr;
         oeh::HostServices services(generate, control.service());
         control.bind(&services);
 
-        // Stops the probe and forwarded calls before the server goes, on every exit path.
+        // Stops the probe, the engine side's supervision and its pending control calls before the server goes, on
+        // every exit path.
         struct ControlStop
         {
-            oeh::ControlPlane& plane;
+            oeh::CoreControl& control;
+            oeh_adapter const* table;
+            bool done = false;
+
+            void operator()()
+            {
+                if (!done && table->quiesce != nullptr)
+                {
+                    table->quiesce(table->self);
+                }
+                done = true;
+                control.shutdown();
+            }
 
             ~ControlStop()
             {
-                plane.shutdown();
+                (*this)();
             }
-        } controlStop{control};
+        } controlStop{control, adapter.table};
 
-        ipcForSubmit = &ipc;
-        ipc.start();
-        logEvent(
-            LogLevel::kInfo, "ipc_attached", {{"request_addr", attach.requestAddr}, {"lane", attach.resultAddr()}});
         runtime.start();
-
-        // D-04 step 4: the launcher must find this host's frames equal to the Python host's before READY.
-        if (builder && !opts.launcherEndpoint.empty())
-        {
-            auto const tv = std::chrono::steady_clock::now();
-            auto const result = oeh::validateWithLauncher(
-                *builder, oeh::HmacFrame(attach.hmacKey), opts.launcherEndpoint, startupRequests());
-            auto const ms
-                = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tv);
-            logEvent(result.ok() ? LogLevel::kInfo : LogLevel::kError, "startup_validation",
-                {{"total", std::to_string(result.total)}, {"equal", std::to_string(result.equal)},
-                    {"both_rejected", std::to_string(result.bothRejected)},
-                    {"failed", std::to_string(result.failures.size())}, {"ms", std::to_string(ms.count())}});
-            if (!result.ok())
-            {
-                std::string reasons;
-                for (std::size_t i = 0; i < result.failures.size() && i < kMaxFailuresLogged; ++i)
-                {
-                    logEvent(LogLevel::kError, "startup_validation_failure", {{"detail", result.failures[i]}});
-                    reasons += (i == 0 ? "" : " | ") + result.failures[i];
-                }
-                throw std::runtime_error("startup validation against the launcher failed for "
-                    + std::to_string(result.failures.size()) + " of " + std::to_string(result.total)
-                    + " requests: " + (reasons.empty() ? "no request was validated" : reasons));
-            }
-        }
-        else
-        {
-            logEvent(LogLevel::kWarning, "startup_validation_skipped",
-                {{"reason", builder ? "no --launcher-endpoint" : "no --template"}});
-        }
 
         int const port = services.start(opts.listen);
         logEvent(LogLevel::kInfo, "listening", {{"listen", opts.listen}, {"port", std::to_string(port)}});
-        control.start(); // d1-ctl; the first launcher check has completed when this returns
 
         std::unique_ptr<oeh::DiagWriter> diag;
         if (!opts.diagOut.empty())
         {
-            auto& ipcCounters = ipc.getCounters();
-            diag = std::make_unique<oeh::DiagWriter>(opts.diagOut,
-                [generate, &ipcCounters, &control] { return oeh::sampleHost(generate, &ipcCounters, &control); });
+            auto const* table = adapter.table;
+            diag = std::make_unique<oeh::DiagWriter>(
+                opts.diagOut, [generate, &control, table] { return sample(generate, control, table); });
             diag->start(); // names d1-diag before meta.json lists the threads
-            diag->writeMeta(metaJson(opts, attach, port, control, inject, templateModel));
+            diag->writeMeta(metaJson(opts, port, control, inject, adapter, adapterMeta));
         }
         control.setReady(true);
-        if (!oeh::signalReady(readyFd))
+        if (int const rc = adapter.table->on_serving(adapter.table->self, static_cast<std::uint32_t>(port), &err);
+            rc != 0)
         {
-            throw std::runtime_error("cannot write READY to TLLM_FRONTEND_READY_FD");
+            throw std::runtime_error(bytesText(err));
+        }
+        if (!opts.readyFile.empty())
+        {
+            std::ofstream ready(opts.readyFile + ".tmp", std::ios::trunc);
+            ready << port << "\n";
+            ready.close();
+            std::filesystem::rename(opts.readyFile + ".tmp", opts.readyFile);
         }
         auto const startupMs
             = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -453,40 +505,46 @@ int main(int argc, char** argv)
             sig = sigtimedwait(&signals, nullptr, &timeout);
         }
         logEvent(LogLevel::kInfo, "shutdown_begin",
-            {{"signal", std::to_string(sig)}, {"launcher_gone", launcherGone.load() ? "true" : "false"}});
+            {{"signal", std::to_string(sig)}, {"launcher_gone", engineSideGone.load() ? "true" : "false"}});
         // D-06: stop taking streams, cancel what is in flight and let the terminal events reach the clients while
-        // the lane is still open, then stop the server (remaining calls are cancelled) and close the sockets.
+        // the engine side is still open, then quiesce the adapter, stop the server (remaining calls are cancelled)
+        // and stop the adapter.
         control.setDraining();
         runtime.beginDrain();
         bool const drained = runtime.waitDrained(oeh::SteadyClock::now() + kDrainGrace);
         std::size_t const leftInFlight = runtime.getTable().size();
         if (!drained && !runtime.isEngineDead())
         {
-            // The engine answered none of the remaining cancellations within the grace (rank0 is gone or stuck):
-            // treat it as dead so each stream left ends with an INTERNAL error event while the server still runs,
-            // instead of the UNAVAILABLE that the server shutdown would give it.
+            // The engine answered none of the remaining cancellations within the grace (it is gone or stuck): treat
+            // it as dead so each stream left ends with an INTERNAL error event while the server still runs, instead
+            // of the UNAVAILABLE that the server shutdown would give it.
             logEvent(LogLevel::kWarning, "drain_timeout", {{"left_in_flight", std::to_string(leftInFlight)}});
             runtime.onEngineDead();
             control.onEngineDead();
         }
-        auto const& c = ipc.getCounters();
-        auto const flushDeadline = oeh::SteadyClock::now() + kIpcFlushGrace;
-        while (c.framesSent.load() < c.requestsSubmitted.load() && oeh::SteadyClock::now() < flushDeadline)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds{5});
-        }
-        control.shutdown();
+        controlStop();
         services.shutdown(kServerGrace);
         runtime.stop();
-        ipc.stop();
+        auto finalStats = sample(generate, control, adapter.table);
+        adapterStop();
         if (diag)
         {
             diag->stop();
         }
         logEvent(LogLevel::kInfo, "drain_end",
             {{"drained", drained ? "true" : "false"}, {"left_in_flight", std::to_string(leftInFlight)}});
-        logCounters(c, runtime.getCounters());
-        exitCode = launcherGone.load() ? kExitLauncherGone : 0;
+        logCounters(runtime.getCounters());
+        if (!opts.statsDump.empty())
+        {
+            oeh::mergeJson(finalStats, adapterStats(adapter.table, OEH_STATS_SAMPLE));
+            writeStatsDump(opts.statsDump, std::move(finalStats));
+        }
+        exitCode = engineSideGone.load() ? goneExitCode.load() : 0;
+    }
+    catch (oeh::AdapterLoadError const& e)
+    {
+        logEvent(LogLevel::kError, "startup_failed", {{"error", e.what()}});
+        exitCode = kExitStartup;
     }
     catch (std::exception const& e)
     {

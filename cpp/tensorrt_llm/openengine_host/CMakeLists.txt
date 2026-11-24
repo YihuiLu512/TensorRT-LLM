@@ -99,25 +99,63 @@ oehost_target_options(oehost_core)
 if(OEHOST_BUILD_HOST)
   oehost_generate_protos(oehost_proto)
   oehost_target_options(oehost_proto)
+  oehost_target_options(oehost_proto_msgs)
 
-  # Everything but main(), so that the unit tests link the same code.
+  # Engine host core: gRPC server, streams, formatting of engine events,
+  # Control, self-report, adapter loading (oehost_adapter.h). No
+  # libtensorrt_llm, no ZeroMQ.
   add_library(
-    oehost_host STATIC
+    oehost_hostcore STATIC
+    adapterLoader.cpp
+    capability.cpp
     cliOptions.cpp
     coalesce.cpp
-    control.cpp
+    coreControl.cpp
+    coreRuntime.cpp
     diag.cpp
-    formatter.cpp
-    generateReactor.cpp
+    eventFormatter.cpp
     hostLog.cpp
+    hostServiceTable.cpp
     hostServices.cpp
-    ipcChannel.cpp
-    responseDecoder.cpp
-    resultCodec.cpp
     segTime.cpp
     streamTable.cpp)
-  target_link_libraries(oehost_host PUBLIC oehost_core oehost_proto oehost::zmq
-                                           oehost::trtllm Threads::Threads)
+  target_link_libraries(
+    oehost_hostcore PUBLIC oehost_core oehost_proto oehost::json
+                           OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+  set_target_properties(oehost_hostcore PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  oehost_target_options(oehost_hostcore)
+
+  # The TRT-LLM adapter's sources. Built twice: into libtrtllm_oeh_adapter.so
+  # (with adapterShim.cpp in place of the core's logging and injection) and, for
+  # the unit tests and the in-process classes below, against the core.
+  set(OEHOST_TRTLLM_ADAPTER_SOURCES
+      formatter.cpp
+      ipcChannel.cpp
+      launcherControl.cpp
+      responseDecoder.cpp
+      resultCodec.cpp
+      trtllmBridge.cpp
+      trtllmDiag.cpp)
+  add_library(oehost_trtllm_side STATIC ${OEHOST_TRTLLM_ADAPTER_SOURCES})
+  target_link_libraries(
+    oehost_trtllm_side PUBLIC oehost_hostcore oehost_core oehost_proto
+                              oehost::zmq oehost::trtllm Threads::Threads)
+  set_target_properties(oehost_trtllm_side PROPERTIES POSITION_INDEPENDENT_CODE
+                                                      ON)
+  oehost_target_options(oehost_trtllm_side)
+
+  # The S3 classes (GenerateRuntime, ControlPlane) over the core and the TRT-LLM
+  # adapter in one process: what the unit tests exercise.
+  add_library(oehost_host STATIC control.cpp generateReactor.cpp)
+  target_link_libraries(
+    oehost_host
+    PUBLIC oehost_hostcore
+           oehost_trtllm_side
+           oehost_core
+           oehost_proto
+           oehost::zmq
+           oehost::trtllm
+           Threads::Threads)
   set_target_properties(oehost_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
   oehost_target_options(oehost_host)
 
@@ -163,9 +201,45 @@ char const* const kBuiltinStartupRequests = R\"d1jsonl(@OEHOST_STARTUP_REQUESTS_
 endif()
 
 if(OEHOST_BUILD_HOST AND TARGET oehost_request)
+  # libtrtllm_oeh_adapter.so: the TRT-LLM engine adapter, loaded by the host
+  # with dlopen. It exports only oeh_adapter_create; protobuf, abseil and the
+  # adapter's own code stay local to it (version script, -Bsymbolic), and it
+  # does not link gRPC (the host's call_unary carries its launcher calls).
+  add_library(
+    trtllm_oeh_adapter SHARED
+    ${OEHOST_TRTLLM_ADAPTER_SOURCES}
+    adapterShim.cpp
+    requestBuilder.cpp
+    requestRules.cpp
+    segTime.cpp
+    startupValidation.cpp
+    trtllmAdapter.cpp
+    ${_oehost_startup_cpp})
+  target_include_directories(
+    trtllm_oeh_adapter
+    PRIVATE ${OEHOST_INCLUDE_ROOT}
+            $<TARGET_PROPERTY:${OEHOST_GRPCPP},INTERFACE_INCLUDE_DIRECTORIES>)
+  target_link_libraries(
+    trtllm_oeh_adapter PRIVATE oehost_core oehost_proto_msgs oehost::zmq
+                               oehost::trtllm oehost::json Threads::Threads)
+  set_target_properties(
+    trtllm_oeh_adapter
+    PROPERTIES OUTPUT_NAME trtllm_oeh_adapter LIBRARY_OUTPUT_DIRECTORY
+                                              ${CMAKE_CURRENT_BINARY_DIR}
+               CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  target_link_options(
+    trtllm_oeh_adapter PRIVATE
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/trtllmAdapter.map
+    -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+  oehost_target_options(trtllm_oeh_adapter)
+  if(OEHOST_TRTLLM_RPATH)
+    set_target_properties(trtllm_oeh_adapter PROPERTIES BUILD_RPATH
+                                                        ${OEHOST_TRTLLM_RPATH})
+  endif()
+
   add_executable(trtllm-openengine-host main.cpp)
-  target_link_libraries(trtllm-openengine-host PRIVATE oehost_host
-                                                       oehost_request)
+  target_link_libraries(trtllm-openengine-host PRIVATE oehost_hostcore)
+  add_dependencies(trtllm-openengine-host trtllm_oeh_adapter)
   oehost_target_options(trtllm-openengine-host)
   execute_process(
     COMMAND git -C ${OEHOST_REPO_ROOT} rev-parse --short=10 HEAD
@@ -178,12 +252,15 @@ if(OEHOST_BUILD_HOST AND TARGET oehost_request)
   target_compile_definitions(
     trtllm-openengine-host PRIVATE OEHOST_GIT_SHA="${_oehost_sha}"
                                    OEHOST_SANITIZE_INFO="${_oehost_san_info}")
+  target_compile_definitions(trtllm_oeh_adapter
+                             PRIVATE OEHOST_GIT_SHA="${_oehost_sha}")
   if(OEHOST_TRTLLM_RPATH)
     set_target_properties(trtllm-openengine-host
                           PROPERTIES BUILD_RPATH ${OEHOST_TRTLLM_RPATH})
   endif()
   if(NOT OEHOST_STANDALONE)
     install(TARGETS trtllm-openengine-host RUNTIME DESTINATION bin)
+    install(TARGETS trtllm_oeh_adapter LIBRARY DESTINATION bin)
   endif()
 elseif(OEHOST_BUILD_HOST)
   message(WARNING "openengine_host: requestBuilder.cpp is missing; "

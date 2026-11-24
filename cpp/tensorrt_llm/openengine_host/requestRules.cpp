@@ -115,7 +115,7 @@ public:
         {
             return {grpc::StatusCode::UNIMPLEMENTED, *mPending};
         }
-        return grpc::Status::OK;
+        return grpc::Status();
     }
 
 private:

@@ -17,10 +17,14 @@
 
 #pragma once
 
-//! In-flight request table of trtllm-openengine-host: executor client id <-> stream state, plus the set of active
+//! In-flight request table of the engine host core: request handle <-> stream state, plus the set of active
 //! OpenEngine request ids (the Python host's ActiveRequest registry). Sharded; every method is thread-safe.
+//! A handle is handleBase | counter, counter starting at 1. The core uses handleBase 0 (handles 1, 2, ...; the
+//! adapter maps them to engine ids); the default handleBase is the TRT-LLM host's client id namespace
+//! (namespaceClientId(1, 0)), so that a table on its own hands out executor client ids.
 
-#include "tensorrt_llm/openengine_host/formatter.h"
+#include "tensorrt_llm/openengine_host/eventFormatter.h"
+#include "tensorrt_llm/openengine_host/formatParams.h"
 
 #include <grpcpp/support/status.h>
 
@@ -72,14 +76,14 @@ struct OutboundMessage
 //! State of one Generate stream. Fields below the mutex are guarded by it.
 struct StreamState
 {
-    StreamState(std::uint64_t clientId, FormatParams params);
+    StreamState(std::uint64_t clientId, StreamParams params);
 
-    std::uint64_t const clientId;
+    std::uint64_t const clientId; //!< The request handle.
     std::string const requestId;
     SteadyClock::time_point const startedAt;
 
     std::mutex mutex;
-    StreamFormatter formatter;
+    EventFormatter formatter;
     std::deque<OutboundMessage> queue; //!< Formatted, not yet written.
     std::size_t queuedEvents = 0;      //!< Sum of the queued messages' events (what the queue bound counts).
     OutboundMessage current;           //!< The message being written while writing is true.
@@ -100,11 +104,12 @@ struct StreamState
 class StreamTable
 {
 public:
-    explicit StreamTable(std::size_t shards = 64);
+    explicit StreamTable(std::size_t shards = 64, std::uint64_t handleBase = namespaceClientId(kHostFrontendId, 0));
     StreamTable(StreamTable const&) = delete;
     StreamTable& operator=(StreamTable const&) = delete;
 
-    //! A fresh client id in the host's namespace: namespaceClientId(1, counter), counter starting at 1.
+    //! A fresh handle: handleBase | counter, counter starting at 1 (with the default base, namespaceClientId(1,
+    //! counter)).
     [[nodiscard]] std::uint64_t nextClientId() noexcept;
 
     //! Marks requestId active for clientId; false when it is already active.
@@ -135,6 +140,7 @@ private:
 
     std::unique_ptr<Shard[]> mShards;
     std::size_t mShardCount;
+    std::uint64_t mHandleBase;
     std::atomic<std::uint64_t> mCounter{0};
     std::atomic<std::size_t> mSize{0};
 };

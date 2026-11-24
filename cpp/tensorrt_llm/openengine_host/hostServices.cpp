@@ -17,7 +17,7 @@
 
 #include "tensorrt_llm/openengine_host/hostServices.h"
 
-#include "tensorrt_llm/openengine_host/generateReactor.h"
+#include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 
 #include "openengine/v1/openengine.grpc.pb.h"
@@ -55,7 +55,7 @@ public:
 class InferenceService final : public oe::Inference::CallbackService
 {
 public:
-    explicit InferenceService(GenerateRuntime* generate)
+    explicit InferenceService(CoreRuntime* generate)
         : mGenerate(generate)
     {
     }
@@ -73,14 +73,14 @@ public:
     }
 
 private:
-    GenerateRuntime* mGenerate;
+    CoreRuntime* mGenerate;
 };
 
 } // namespace
 
 struct HostServices::Impl
 {
-    Impl(GenerateRuntime* generate, grpc::Service* controlService)
+    Impl(CoreRuntime* generate, grpc::Service* controlService)
         : inference(generate)
         , control(controlService)
     {
@@ -94,7 +94,7 @@ struct HostServices::Impl
     bool healthShutdown = false;
 };
 
-HostServices::HostServices(GenerateRuntime* generate, grpc::Service* control)
+HostServices::HostServices(CoreRuntime* generate, grpc::Service* control)
     : mImpl(std::make_unique<Impl>(generate, control))
 {
 }

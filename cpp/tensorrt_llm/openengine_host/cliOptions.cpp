@@ -141,6 +141,27 @@ CliOptions parseCli(std::vector<std::string> const& args)
                 throw CliError(std::string("--log-level: ") + e.what());
             }
         }
+        else if (name == "--port")
+        {
+            constexpr std::uint64_t kMaxPort = 65535;
+            o.listen = "0.0.0.0:" + std::to_string(parseNumber(name, takeValue(), kMaxPort));
+        }
+        else if (name == "--adapter")
+        {
+            o.adapterPath = takeValue();
+        }
+        else if (name == "--adapter-config")
+        {
+            o.adapterConfig = takeValue();
+        }
+        else if (name == "--ready-file")
+        {
+            o.readyFile = takeValue();
+        }
+        else if (name == "--stats-dump")
+        {
+            o.statsDump = takeValue();
+        }
         else if (name == "--help" || name == "-h")
         {
             noValue();
@@ -165,6 +186,8 @@ std::string cliUsage()
            "         [--max-inflight N (0 = unlimited)] [--coalesce-on-backlog (default) | --no-coalesce-on-backlog]\n"
            "         [--coalesce-max-tokens N (64)]\n"
            "         [--diag-out DIR] [--segtime] [--log-level error|warning|info|debug (info)]\n"
+           "         [--adapter PATH (libtrtllm_oeh_adapter.so beside this binary)] [--adapter-config JSON|PATH]\n"
+           "         [--port N (= --listen 0.0.0.0:N)] [--ready-file PATH] [--stats-dump PATH]\n"
            "Attach information is read from TLLM_EXECUTOR_ATTACH_INFO and TLLM_EXECUTOR_FRONTEND_ID; READY is\n"
            "written to the pipe in TLLM_FRONTEND_READY_FD.\n";
 }

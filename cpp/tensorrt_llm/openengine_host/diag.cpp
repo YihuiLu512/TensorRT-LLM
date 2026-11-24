@@ -20,10 +20,8 @@
 #include "tensorrt_llm/openengine_host/segTime.h"
 
 #include "tensorrt_llm/executor/version.h"
-#include "tensorrt_llm/openengine_host/control.h"
-#include "tensorrt_llm/openengine_host/generateReactor.h"
+#include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
-#include "tensorrt_llm/openengine_host/ipcChannel.h"
 
 #include <dirent.h>
 #include <unistd.h>
@@ -53,6 +51,7 @@ constexpr char const* kJsonlFile = "diag.jsonl";
 constexpr char const* kMetaFile = "meta.json";
 
 std::array<std::atomic<std::uint64_t>, kInjectSiteCount> gBusyNs{};
+std::array<std::atomic<bool>, kInjectSiteCount> gSleep{};
 std::array<std::atomic<std::uint64_t>, kInjectSiteCount> gApplied{};
 
 std::uint64_t threadCpuNow() noexcept
@@ -126,6 +125,10 @@ char const* injectSiteName(InjectSite site) noexcept
     case InjectSite::kHs: return "hs";
     case InjectSite::kHd: return "hd";
     case InjectSite::kHr: return "hr";
+    case InjectSite::kSd: return "sd";
+    case InjectSite::kRq: return "rq";
+    case InjectSite::kEv: return "ev";
+    case InjectSite::kGr: return "gr";
     }
     return "?";
 }
@@ -138,7 +141,17 @@ void detail::injectSlow(InjectSite site) noexcept
     {
         return;
     }
-    busyThreadCpu(ns);
+    if (gSleep[index].load(std::memory_order_relaxed))
+    {
+        timespec ts{static_cast<time_t>(ns / 1'000'000'000ULL), static_cast<long>(ns % 1'000'000'000ULL)};
+        while (::nanosleep(&ts, &ts) != 0)
+        {
+        }
+    }
+    else
+    {
+        busyThreadCpu(ns);
+    }
     gApplied[index].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -169,7 +182,7 @@ InjectConfig parseInjectSpec(std::string const& spec)
         auto const second = first == std::string::npos ? std::string::npos : entry.find(':', first + 1);
         if (second == std::string::npos)
         {
-            throw std::invalid_argument(std::string(kInjectEnv) + ": '" + entry + "' is not <site>:busy:<ns>");
+            throw std::invalid_argument(std::string(kInjectEnv) + ": '" + entry + "' is not <site>:<mode>:<ns>");
         }
         auto const site = entry.substr(0, first);
         auto const mode = entry.substr(first + 1, second - first - 1);
@@ -184,12 +197,17 @@ InjectConfig parseInjectSpec(std::string const& spec)
         }
         if (index == kInjectSiteCount)
         {
-            throw std::invalid_argument(std::string(kInjectEnv) + ": unknown site '" + site + "' (hs, hd or hr)");
+            throw std::invalid_argument(
+                std::string(kInjectEnv) + ": unknown site '" + site + "' (hs, hd, hr, sd, rq, ev or gr)");
         }
-        if (mode != "busy")
+        // hs, hd and hr spin (their positive controls count CPU); the other sites may also sleep.
+        bool const sleepAllowed = index >= static_cast<std::size_t>(InjectSite::kSd);
+        if (mode != "busy" && !(mode == "sleep" && sleepAllowed))
         {
-            throw std::invalid_argument(std::string(kInjectEnv) + ": unknown mode '" + mode + "' (busy)");
+            throw std::invalid_argument(std::string(kInjectEnv) + ": unknown mode '" + mode + "' for site '" + site
+                + "' (busy" + (sleepAllowed ? " or sleep)" : ")"));
         }
+        config.sleep[index] = mode == "sleep";
         char* end = nullptr;
         auto const ns = std::strtoull(value.c_str(), &end, 10);
         if (value.empty() || end == nullptr || *end != '\0' || value[0] == '-')
@@ -206,6 +224,7 @@ void configureInjection(InjectConfig const& config)
     for (std::size_t i = 0; i < kInjectSiteCount; ++i)
     {
         gBusyNs[i].store(config.busyNs[i], std::memory_order_relaxed);
+        gSleep[i].store(config.sleep[i], std::memory_order_relaxed);
         gApplied[i].store(0, std::memory_order_relaxed);
     }
     detail::gInjectEnabled.store(config.any(), std::memory_order_release);
@@ -228,8 +247,23 @@ InjectConfig currentInjection()
     for (std::size_t i = 0; i < kInjectSiteCount; ++i)
     {
         config.busyNs[i] = gBusyNs[i].load(std::memory_order_relaxed);
+        config.sleep[i] = gSleep[i].load(std::memory_order_relaxed);
     }
     return config;
+}
+
+std::string injectSpecText(InjectConfig const& config)
+{
+    std::string text;
+    for (std::size_t i = 0; i < kInjectSiteCount; ++i)
+    {
+        if (config.busyNs[i] != 0)
+        {
+            text += (text.empty() ? "" : ",") + std::string(injectSiteName(static_cast<InjectSite>(i)))
+                + (config.sleep[i] ? ":sleep:" : ":busy:") + std::to_string(config.busyNs[i]);
+        }
+    }
+    return text;
 }
 
 std::uint64_t injectApplied(InjectSite site) noexcept
@@ -335,7 +369,7 @@ nlohmann::json tokensPerTokenMsgJson(GenerateCounters const& g)
 
 } // namespace
 
-nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc, ControlPlane const* control)
+nlohmann::json sampleCore(CoreRuntime const* runtime)
 {
     auto n = [](std::atomic<std::uint64_t> const& a) { return a.load(std::memory_order_relaxed); };
     nlohmann::json j = nlohmann::json::object();
@@ -362,6 +396,7 @@ nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc
             {"outbound_max_stream", q.maxQueued}, {"outbound_queued_events", q.queuedEvents}, {"writing", q.writing},
             {"dispatch_queued_frames", q.dispatchQueuedFrames}};
         j["engine_dead"] = runtime->isEngineDead();
+        j["adapter"] = {{"on_events_calls", runtime->adapterEventCalls()}, {"events", runtime->adapterEvents()}};
     }
     else
     {
@@ -370,23 +405,27 @@ nlohmann::json sampleHost(GenerateRuntime const* runtime, IpcCounters const* ipc
         j["queues"] = nlohmann::json::object();
         j["engine_dead"] = nullptr;
     }
-    if (ipc != nullptr)
-    {
-        auto const submitted = n(ipc->requestsSubmitted);
-        auto const sent = n(ipc->framesSent);
-        j["ipc"] = {{"requests_submitted", submitted}, {"requests_refused", n(ipc->requestsRefused)},
-            {"frames_sent", sent}, {"frames_received", n(ipc->framesReceived)}, {"bad_hmac", n(ipc->badHmac)},
-            {"decode_errors", n(ipc->decodeErrors)}, {"sentinels", n(ipc->sentinels)}};
-        j["queues"]["send_queue_depth"] = submitted >= sent ? submitted - sent : 0;
-    }
-    if (control != nullptr)
-    {
-        auto const m = control->monitorState();
-        j["health"] = {{"serving", m.serving}, {"launcher_configured", m.launcherConfigured},
-            {"launcher_serving", m.launcherServing}, {"launcher_consecutive_failures", m.consecutiveFailures},
-            {"launcher_checks", m.checks}, {"launcher_failures", m.failures}, {"gone", m.gone}};
-    }
     return j;
+}
+
+void mergeJson(nlohmann::json& dst, nlohmann::json const& src)
+{
+    if (!dst.is_object() || !src.is_object())
+    {
+        dst = src;
+        return;
+    }
+    for (auto it = src.begin(); it != src.end(); ++it)
+    {
+        if (dst.contains(it.key()) && dst[it.key()].is_object() && it.value().is_object())
+        {
+            mergeJson(dst[it.key()], it.value());
+        }
+        else
+        {
+            dst[it.key()] = it.value();
+        }
+    }
 }
 
 DiagWriter::DiagWriter(std::string dir, Sampler sample, std::chrono::milliseconds period)

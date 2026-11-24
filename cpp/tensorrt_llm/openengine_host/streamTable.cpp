@@ -24,7 +24,7 @@
 namespace tensorrt_llm::oehost
 {
 
-StreamState::StreamState(std::uint64_t clientId_, FormatParams params)
+StreamState::StreamState(std::uint64_t clientId_, StreamParams params)
     : clientId(clientId_)
     , requestId(params.requestId)
     , startedAt(SteadyClock::now())
@@ -32,9 +32,10 @@ StreamState::StreamState(std::uint64_t clientId_, FormatParams params)
 {
 }
 
-StreamTable::StreamTable(std::size_t shards)
+StreamTable::StreamTable(std::size_t shards, std::uint64_t handleBase)
     : mShards(std::make_unique<Shard[]>(shards == 0 ? 1 : shards))
     , mShardCount(shards == 0 ? 1 : shards)
+    , mHandleBase(handleBase)
 {
 }
 
@@ -52,7 +53,7 @@ StreamTable::Shard& StreamTable::shardFor(std::string const& requestId) const
 
 std::uint64_t StreamTable::nextClientId() noexcept
 {
-    return namespaceClientId(kHostFrontendId, mCounter.fetch_add(1) + 1);
+    return mHandleBase | ((mCounter.fetch_add(1) + 1) & kClientCounterMask);
 }
 
 bool StreamTable::reserveRequestId(std::string const& requestId, std::uint64_t clientId)

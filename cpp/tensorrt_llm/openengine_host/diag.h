@@ -19,10 +19,13 @@
 
 //! Diagnostics of trtllm-openengine-host (D-22): fault-injection points and the self-report files.
 //!
-//! Injection points: TLLM_D1_INJECT="<site>:busy:<ns>[,<site>:busy:<ns>...]" with site hs (before each gRPC write is
-//! started), hd (after each response item is decoded, before it is dispatched) or hr (before each request is
-//! encoded). "busy" spins on the calling thread's CPU clock until it has consumed <ns> of CPU. Without the variable
-//! every site costs one relaxed atomic load and a not-taken branch.
+//! Injection points: TLLM_D1_INJECT="<site>:<mode>:<ns>[,...]" with site hs (before each gRPC write is started),
+//! hd (after each engine result is decoded, before it is handed to the core), hr (before each request is prepared),
+//! sd (per request on the adapter's send path), rq (before each prepared request is submitted), ev (per event batch
+//! the adapter delivers) or gr (per response on the glm adapter's receive thread); the numbers are the OEH_INJECT_*
+//! values of oehost_adapter.h. Mode "busy" spins on the calling thread's CPU clock until it has consumed <ns> of CPU;
+//! "sleep" (sd, rq, ev and gr only) sleeps <ns> of wall clock. Without the variable every site costs one relaxed
+//! atomic load and a not-taken branch.
 //!
 //! Self-report (--diag-out DIR): meta.json at startup, then diag.jsonl with one JSON object per second (schema
 //! "d1-diag/1"): counters, queue depths, injection counts and per-thread CPU time from /proc/self/task.
@@ -44,17 +47,21 @@ namespace tensorrt_llm::oehost
 {
 
 class ControlPlane;
-class GenerateRuntime;
+class CoreRuntime;
 struct IpcCounters;
 
 enum class InjectSite : std::size_t
 {
     kHs = 0, //!< Before a GenerateResponse write is started.
-    kHd = 1, //!< After a response item is decoded from the lane.
-    kHr = 2, //!< Before a GenerationRequest is encoded.
+    kHd = 1, //!< After an engine result is decoded (adapter).
+    kHr = 2, //!< Before a request is prepared.
+    kSd = 3, //!< Per request on the adapter's send path.
+    kRq = 4, //!< Before a prepared request is submitted to the adapter.
+    kEv = 5, //!< Per event batch delivered by the adapter.
+    kGr = 6, //!< Per response on the glm adapter's receive thread.
 };
 
-inline constexpr std::size_t kInjectSiteCount = 3;
+inline constexpr std::size_t kInjectSiteCount = 7;
 
 [[nodiscard]] char const* injectSiteName(InjectSite site) noexcept;
 
@@ -75,7 +82,8 @@ inline void injectPoint(InjectSite site) noexcept
 
 struct InjectConfig
 {
-    std::array<std::uint64_t, kInjectSiteCount> busyNs{}; //!< 0: site not injected.
+    std::array<std::uint64_t, kInjectSiteCount> busyNs{}; //!< 0: site not injected (the delay of either mode).
+    std::array<bool, kInjectSiteCount> sleep{};           //!< Mode "sleep" instead of "busy".
 
     [[nodiscard]] bool any() const noexcept;
 };
@@ -89,6 +97,8 @@ void configureInjection(InjectConfig const& config);
 
 //! Reads TLLM_D1_INJECT (unset or empty: injection off). Returns the installed config.
 InjectConfig configureInjectionFromEnvironment();
+//! The spec text of config ("hd:busy:500,rq:sleep:1000"); empty when nothing is injected.
+[[nodiscard]] std::string injectSpecText(InjectConfig const& config);
 
 [[nodiscard]] InjectConfig currentInjection();
 [[nodiscard]] std::uint64_t injectApplied(InjectSite site) noexcept;
@@ -118,11 +128,17 @@ struct ThreadCpu
 //! Build information for meta.json: binary, version, git commit, compiler, build options.
 [[nodiscard]] nlohmann::json buildInfo();
 
-//! The host-specific part of a diag.jsonl line: "counters" (GenerateCounters, with hr / hd / hs that the injection
-//! points count against; null without a Generate runtime), "ipc" (IpcCounters), "queues" and "health". Any argument
-//! may be nullptr.
+//! The core part of a diag.jsonl line: "counters" (GenerateCounters, with hr / hd / hs that the injection points
+//! count against; null without a Generate runtime), "queues", "engine_dead" and "adapter" (events delivered).
+[[nodiscard]] nlohmann::json sampleCore(CoreRuntime const* runtime);
+
+//! sampleCore plus the TRT-LLM parts: "ipc" (IpcCounters) and "health" (launcher supervision). Any argument may be
+//! nullptr. (Defined with the TRT-LLM adapter code.)
 [[nodiscard]] nlohmann::json sampleHost(
-    GenerateRuntime const* runtime, IpcCounters const* ipc, ControlPlane const* control);
+    CoreRuntime const* runtime, IpcCounters const* ipc, ControlPlane const* control);
+
+//! Merges src into dst: objects key by key (recursively), anything else replaces.
+void mergeJson(nlohmann::json& dst, nlohmann::json const& src);
 
 //! Writes the per-second self-report. sample() is called on the d1-diag thread and returns the variable part of a
 //! line; DiagWriter adds ts_unix_ns, uptime_s, seq, inject and threads.

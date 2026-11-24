@@ -31,6 +31,12 @@
 //! Supervision (thread d1-ctl): every monitorPeriod the launcher's grpc.health.v1 Check("") with monitorTimeout; after
 //! monitorFailureLimit consecutive failures, or when the parent process changes, the host reports NOT_SERVING and
 //! calls the gone handler (which shuts the host down).
+//!
+//! ControlPlane is CoreControl (coreControl.h) with the TRT-LLM adapter's LauncherControl (launcherControl.h) as the
+//! engine side, both in this process; trtllm-openengine-host composes the same two through oehost_adapter.h.
+
+#include "tensorrt_llm/openengine_host/capability.h"
+#include "tensorrt_llm/openengine_host/coreControl.h"
 
 #include <nlohmann/json.hpp>
 
@@ -58,27 +64,6 @@ namespace tensorrt_llm::oehost
 
 class GenerateRuntime;
 class HostServices;
-
-inline constexpr char const* kCapabilityProfileName = "v1";
-//! Request-id prefix of the Health inference probe (the Python host's prefix).
-inline constexpr char const* kHealthProbePrefix = "__openengine_health_probe__";
-
-//! One entry of profile v1 (W1 profile.json). declare holds the profile's value: false, true, "passthrough",
-//! "absent", "unset", [] , {"supported": false, ...}, a number, or "local" for this host's own counters.
-struct CapabilityRule
-{
-    std::string section; //!< model_info_extra, model_info_fields, generation_capabilities, server_info_extra,
-                         //!< server_info_fields or load_info_attributes.
-    std::string key;     //!< Struct key or proto field name(s) as written in profile.json.
-    nlohmann::json declare;
-};
-
-[[nodiscard]] std::vector<CapabilityRule> const& capabilityProfileV1();
-
-//! Rewrites a launcher ModelInfo / ServerInfo to what this host implements: the intersection of profile v1 and the
-//! launcher's declaration. Struct keys that profile v1 does not list are removed; returns how many were removed.
-std::size_t rewriteModelInfo(openengine::v1::ModelInfo& info);
-std::size_t rewriteServerInfo(openengine::v1::ServerInfo& info);
 
 struct ControlConfig
 {
