@@ -917,8 +917,8 @@ bool Session::create(std::string& error)
 
 int Session::start(std::string& error)
 {
-    oeh_bytes err{};
     int rc = 0;
+    std::string startError;
     if (mFixture)
     {
         mFixture->beforeStart();
@@ -927,11 +927,14 @@ int Session::start(std::string& error)
         [&]
         {
             HostThreadScope scope; // the core's thread inside start()
+            oeh_bytes err{};
             rc = mAdapter->start(mAdapter->self, sink.table(), &err);
+            // K-6: the error text is valid until the next call on this thread; this thread ends here.
+            startError = std::string(view(err));
         });
     if (rc != 0)
     {
-        error = "start returned " + std::to_string(rc) + ": " + std::string(view(err));
+        error = "start returned " + std::to_string(rc) + ": " + startError;
         return rc;
     }
     mStarted = true;
