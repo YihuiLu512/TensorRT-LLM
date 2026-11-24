@@ -78,10 +78,24 @@ void proxyEvents(void* ctx, oeh_event_batch const* batch)
     auto const& d = b->defect;
     if (d == "double_terminal")
     {
+        // Delivers the batch, then its terminal events once more (nothing else: the other events stay in order).
         forward(b, batch);
         if (anyFinish(batch))
         {
-            forward(b, batch);
+            oeh::EventBatchBuilder again;
+            for (std::uint32_t i = 0; i < batch->n_events; ++i)
+            {
+                if (batch->finish[i] != OEH_FINISH_NONE)
+                {
+                    oeh::EventBatchBuilder::Event e;
+                    e.handle = batch->handle[i];
+                    e.finish = batch->finish[i];
+                    e.stopKind = batch->stop_kind[i];
+                    e.stopToken = batch->stop_token[i];
+                    again.add(e);
+                }
+            }
+            forward(b, &again.view());
         }
     }
     else if (d == "unknown_handle")
