@@ -22,6 +22,7 @@
 #include "grpc/health/v1/health.pb.h"
 #include "openengine/v1/lifecycle.pb.h"
 
+#include <cstddef>
 #include <ctime>
 #include <future>
 #include <memory>
@@ -86,7 +87,9 @@ void LauncherControl::reportHealth()
         std::lock_guard<std::mutex> lock(mStateMutex);
         ok = !mState.launcherConfigured || mState.launcherServing;
     }
-    if (mSink != nullptr && mSink->on_health != nullptr)
+    // A sink of an older minor version ends before on_health / on_gone: those are absent (A-5).
+    if (mSink != nullptr && mSink->struct_size >= offsetof(oeh_sink, on_health) + sizeof(mSink->on_health)
+        && mSink->on_health != nullptr)
     {
         mSink->on_health(mSink->ctx, ok ? 1 : 0);
     }
@@ -214,7 +217,8 @@ void LauncherControl::markGone(std::string const& reason, oeh::Pairs fields)
     fields.emplace_back("reason", reason);
     LogFields logFields(fields.begin(), fields.end());
     logEvent(LogLevel::kError, "launcher_gone", logFields);
-    if (mSink != nullptr && mSink->on_gone != nullptr)
+    if (mSink != nullptr && mSink->struct_size >= offsetof(oeh_sink, on_gone) + sizeof(mSink->on_gone)
+        && mSink->on_gone != nullptr)
     {
         std::string const message = "the launcher is gone (" + reason + ")";
         mSink->on_gone(mSink->ctx, oeh::bytesOf(reason), oeh::bytesOf(message), kExitLauncherGone);
