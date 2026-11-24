@@ -151,6 +151,9 @@ public:
     [[nodiscard]] oeh_sink const* sink() const noexcept;
     //! Replaces the engine-side hooks (call before the adapter starts).
     void setEngineSideHooks(EngineSideHooks hooks);
+    //! The gRPC status code (1..16) of a Generate refused because the engine is dead (META "engine_dead_code";
+    //! default INTERNAL). Other values are ignored.
+    void setEngineDeadCode(int code) noexcept;
 
     //! Starts the d1-watchdog thread and the dispatch threads (GenerateConfig::dispatchThreads).
     void start();
@@ -303,6 +306,7 @@ private:
     StreamTable mTable;
     GenerateCounters mCounters;
     std::atomic<bool> mEngineDead{false};
+    std::atomic<int> mEngineDeadCode{13}; //!< gRPC code of a Generate refused because the engine is dead.
     std::atomic<bool> mEngineDeadReported{false};
     std::atomic<std::uint64_t> mAdapterEventCalls{0};
     std::atomic<std::uint64_t> mAdapterEvents{0};

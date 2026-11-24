@@ -173,6 +173,14 @@ oeh_sink const* CoreRuntime::sink() const noexcept
     return &mSink;
 }
 
+void CoreRuntime::setEngineDeadCode(int code) noexcept
+{
+    if (code >= 1 && code <= 16)
+    {
+        mEngineDeadCode.store(code, std::memory_order_relaxed);
+    }
+}
+
 void CoreRuntime::setEngineSideHooks(EngineSideHooks hooks)
 {
     mHooks = std::move(hooks);
@@ -363,7 +371,8 @@ grpc::ServerWriteReactor<oe::GenerateResponse>* CoreRuntime::generate(
     }
     if (mEngineDead.load())
     {
-        return reject(grpc::StatusCode::INTERNAL, kEngineDeadMessage);
+        return reject(
+            static_cast<grpc::StatusCode>(mEngineDeadCode.load(std::memory_order_relaxed)), kEngineDeadMessage);
     }
     auto const& requestId = request->request_id();
     if (requestId.empty())

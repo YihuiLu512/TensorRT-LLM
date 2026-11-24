@@ -251,6 +251,7 @@ nlohmann::json metaJson(oeh::CliOptions const& o, int port, oeh::CoreControl con
     extra.erase("generate_enabled");
     extra.erase("probe_token_id");
     extra.erase("probe_model");
+    extra.erase("engine_dead_code");
     oeh::mergeJson(meta, extra);
     return meta;
 }
@@ -437,6 +438,7 @@ int main(int argc, char** argv)
         }
         auto const adapterMeta = adapterStats(adapter.table, OEH_STATS_META);
         bool const generateEnabled = adapterMeta.value("generate_enabled", true);
+        runtime.setEngineDeadCode(adapterMeta.value("engine_dead_code", 13));
         control.setProbe(adapterMeta.value("probe_model", std::string()),
             adapterMeta.value("probe_token_id", static_cast<std::uint32_t>(1)));
         oeh::CoreRuntime* const generate = generateEnabled ? &runtime : nullptr;

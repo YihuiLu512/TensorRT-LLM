@@ -222,7 +222,9 @@ extern "C"
                                  core reads: "generate_enabled" (bool, default true: false serves Generate as
                                  UNIMPLEMENTED without calling prepare), "probe_token_id" (integer, default 1: the
                                  prompt token of the Health inference probe), "probe_model" (string: the probe's
-                                 GenerateRequest.model when Health names none) */
+                                 GenerateRequest.model when Health names none), "engine_dead_code" (integer gRPC
+                                 code 1..16, default 13 INTERNAL: the status of a Generate refused because the engine
+                                 is dead) */
     };
 
     /* ---------- Functions the adapter implements ---------- */
