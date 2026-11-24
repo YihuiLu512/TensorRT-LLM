@@ -166,12 +166,17 @@ extern "C"
         OEH_LOG_DEBUG = 3
     };
 
-    /* Diagnostic injection sites of oeh_host.inject_point (TLLM_D1_INJECT names hs / hd / hr). */
+    /* Diagnostic injection sites of oeh_host.inject_point. TLLM_D1_INJECT (and the host's --inject-file) name them
+       hs / hd / hr / sd / rq / ev / gr, each with a busy (thread CPU) or sleep (wall clock) delay. */
     enum
     {
         OEH_INJECT_HS = 0, /* before a GenerateResponse write is started (core) */
         OEH_INJECT_HD = 1, /* after an engine result is decoded, before it is handed to on_events (adapter) */
-        OEH_INJECT_HR = 2  /* before a request is prepared (core) */
+        OEH_INJECT_HR = 2, /* before a request is prepared (core) */
+        OEH_INJECT_SD = 3, /* per request on the adapter's send path (TRT-LLM adapter: d1-ipc-send) */
+        OEH_INJECT_RQ = 4, /* before a prepared request is submitted to the adapter (core) */
+        OEH_INJECT_EV = 5, /* per on_events call, before the core dispatches the batch (core) */
+        OEH_INJECT_GR = 6  /* per engine response on the glm adapter's receive thread */
     };
 
     /* Services of the host, given to oeh_adapter_create; valid for the adapter's whole life. */
