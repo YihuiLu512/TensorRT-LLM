@@ -284,6 +284,8 @@ if(OEHOST_BUILD_FUZZERS)
   add_subdirectory(fuzz)
 endif()
 
+add_subdirectory(adapters)
+
 if(OEHOST_STANDALONE AND OEHOST_BUILD_TESTS)
   enable_testing()
   oehost_standalone_gtest_support()

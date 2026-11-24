@@ -90,3 +90,5 @@ if(TARGET oehost_request)
     endif()
   endif()
 endif()
+
+add_subdirectory(adapters)
