@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/openengine_host/ipcChannel.h"
 
+#include "tensorrt_llm/openengine_host/diag.h"
 #include "tensorrt_llm/openengine_host/hostLog.h"
 #include "tensorrt_llm/openengine_host/pickle/decoder.h"
 #include "tensorrt_llm/openengine_host/segTime.h"
@@ -169,6 +170,7 @@ void IpcChannel::sendLoop(std::shared_ptr<std::promise<void>> ready)
             frame = std::move(mQueue.front());
             mQueue.pop_front();
         }
+        injectPoint(InjectSite::kSd); // one per frame handed to rank0 (a request or a cancellation)
         try
         {
             push.send(zmq::buffer(frame), zmq::send_flags::none);
