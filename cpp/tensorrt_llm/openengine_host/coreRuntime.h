@@ -268,6 +268,11 @@ private:
     //! startWriteSeg: the segment timer the startWrite call is counted in (which thread pumps).
     void pumpLocked(StreamState& s, Seg startWriteSeg = Seg::kStartWriteGrpc);
     void finishLocked(StreamState& s, grpc::Status status);
+    //! Ends s as a stream of a dead engine (engine-dead error event) unless its engine request already ended; removes
+    //! it from the table. Returns whether it counted as ended by the engine's death.
+    bool endForDeadEngineLocked(StreamState& s);
+    //! oeh_adapter.discard for a prepared request that is not submitted.
+    void discardPrepared(void* prepared) noexcept;
     //! Queues msg (false when it would exceed the bound; the caller then overloads the stream).
     bool enqueueLocked(StreamState& s, OutboundMessage msg);
     //! E-10: abort the engine request, release the request id, drop what is queued behind the message being written

@@ -441,6 +441,17 @@ grpc::ServerWriteReactor<oe::GenerateResponse>* CoreRuntime::generate(
         mLive.emplace(state.get(), state);
     }
     mTable.insert(state);
+    if (mEngineDead.load())
+    {
+        // The engine died after the check above: onEngineDead() may have swept the table before this stream was in
+        // it. End it as a dead-engine stream here (once: engineDone decides between the two) and do not submit.
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            endForDeadEngineLocked(*state);
+        }
+        discardPrepared(prepared);
+        return reactor;
+    }
     injectPoint(InjectSite::kRq);
     int submitted = 13;
     try
@@ -1017,30 +1028,53 @@ void CoreRuntime::onEngineDead()
     for (auto const& state : mTable.snapshot())
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->engineDone)
+        if (endForDeadEngineLocked(*state))
         {
-            continue;
-        }
-        state->engineDone = true;
-        mTable.remove(state->clientId);
-        if (state->cancelPending)
-        {
-            state->cancelPending = false;
-            continue;
-        }
-        ++ended;
-        mCounters.abortsEngineDead.fetch_add(1);
-        if (!state->terminalQueued && !state->finishCalled && state->sink != nullptr)
-        {
-            auto const usage = state->formatter.usage();
-            state->queue.push_back(
-                OutboundMessage{makeErrorResponse(state->requestId, kEngineDeadMessage, usage), true, usage});
-            state->queuedEvents += 1;
-            state->terminalQueued = true;
-            pumpLocked(*state);
+            ++ended;
         }
     }
     logEvent(LogLevel::kError, "engine_dead", {{"streams_ended", std::to_string(ended)}});
+}
+
+bool CoreRuntime::endForDeadEngineLocked(StreamState& s)
+{
+    if (s.engineDone)
+    {
+        return false;
+    }
+    s.engineDone = true;
+    mTable.remove(s.clientId);
+    if (s.cancelPending)
+    {
+        s.cancelPending = false;
+        return false;
+    }
+    mCounters.abortsEngineDead.fetch_add(1);
+    if (!s.terminalQueued && !s.finishCalled && s.sink != nullptr)
+    {
+        auto const usage = s.formatter.usage();
+        s.queue.push_back(OutboundMessage{makeErrorResponse(s.requestId, kEngineDeadMessage, usage), true, usage});
+        s.queuedEvents += 1;
+        s.terminalQueued = true;
+        pumpLocked(s);
+    }
+    return true;
+}
+
+void CoreRuntime::discardPrepared(void* prepared) noexcept
+{
+    if (prepared == nullptr || mAdapter->discard == nullptr)
+    {
+        return;
+    }
+    try
+    {
+        mAdapter->discard(mAdapter->self, prepared);
+    }
+    catch (...)
+    {
+        logEvent(LogLevel::kError, "discard_failed", {});
+    }
 }
 
 CoreRuntime::AbortResult CoreRuntime::abort(std::string const& requestId)
