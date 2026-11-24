@@ -56,8 +56,9 @@ struct CliOptions
         adapterPath;   //!< --adapter PATH: the engine adapter (default: libtrtllm_oeh_adapter.so beside the binary).
     std::string
         adapterConfig; //!< --adapter-config JSON|PATH: the adapter's configuration (inline JSON object or file).
-    std::string readyFile; //!< --ready-file PATH: written with the port once the host serves.
-    std::string statsDump; //!< --stats-dump PATH: final counters (JSON) written at exit.
+    std::string readyFile;  //!< --ready-file PATH: written with the port once the host serves.
+    std::string statsDump;  //!< --stats-dump PATH: final counters (JSON) written at exit.
+    std::string injectFile; //!< --inject-file PATH: TLLM_D1_INJECT spec re-read every second (empty file: off).
 };
 
 //! Parses argv (both "--opt value" and "--opt=value"). Throws CliError on unknown options, missing values or

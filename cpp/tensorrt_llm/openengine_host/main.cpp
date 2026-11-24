@@ -256,6 +256,40 @@ nlohmann::json metaJson(oeh::CliOptions const& o, int port, oeh::CoreControl con
     return meta;
 }
 
+//! --inject-file: re-reads the file (TLLM_D1_INJECT syntax; missing or empty: injection off) and installs it when its
+//! text changed. A malformed spec is logged and the current injection stays.
+void pollInjectFile(std::string const& path, std::string& lastText)
+{
+    std::string text;
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (in)
+        {
+            std::ostringstream os;
+            os << in.rdbuf();
+            text = os.str();
+        }
+    }
+    auto const first = text.find_first_not_of(" \t\r\n");
+    text
+        = first == std::string::npos ? std::string() : text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    if (text == lastText)
+    {
+        return;
+    }
+    lastText = text;
+    try
+    {
+        auto const config = text.empty() ? oeh::InjectConfig{} : oeh::parseInjectSpec(text);
+        oeh::configureInjection(config);
+        logEvent(LogLevel::kWarning, "inject_switch", {{"file", path}, {"spec", oeh::injectSpecText(config)}});
+    }
+    catch (std::invalid_argument const& e)
+    {
+        logEvent(LogLevel::kError, "inject_file_invalid", {{"file", path}, {"error", e.what()}});
+    }
+}
+
 //! --stats-dump: the final counters at exit (sample() plus k = hs_tokens / hs_token_msgs).
 void writeStatsDump(std::string const& path, nlohmann::json stats)
 {
@@ -372,7 +406,9 @@ int main(int argc, char** argv)
         }
 
         auto const adapterPath = opts.adapterPath.empty() ? oeh::besideExecutable(kDefaultAdapter) : opts.adapterPath;
-        adapter = oeh::loadAdapter(adapterPath, adapterConfig(opts, inject.any(), segtime, parent), hostTable.get());
+        // With --inject-file the adapter forwards every injection point to the host, which decides per site.
+        adapter = oeh::loadAdapter(adapterPath,
+            adapterConfig(opts, inject.any() || !opts.injectFile.empty(), segtime, parent), hostTable.get());
         logEvent(LogLevel::kInfo, "adapter_loaded",
             {{"path", adapter.path}, {"sha256", adapter.sha256}, {"name", adapter.name}, {"version", adapter.version},
                 {"abi_major", std::to_string(adapter.abiMajor)}, {"abi_minor", std::to_string(adapter.abiMinor)}});
@@ -501,8 +537,13 @@ int main(int argc, char** argv)
         logEvent(LogLevel::kInfo, "ready", {{"port", std::to_string(port)}, {"startup_ms", std::to_string(startupMs)}});
 
         int sig = 0;
+        std::string injectText = oeh::injectSpecText(inject);
         while (sig <= 0)
         {
+            if (!opts.injectFile.empty())
+            {
+                pollInjectFile(opts.injectFile, injectText);
+            }
             timespec const timeout{1, 0};
             sig = sigtimedwait(&signals, nullptr, &timeout);
         }

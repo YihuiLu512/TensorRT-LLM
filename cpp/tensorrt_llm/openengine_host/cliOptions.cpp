@@ -162,6 +162,10 @@ CliOptions parseCli(std::vector<std::string> const& args)
         {
             o.statsDump = takeValue();
         }
+        else if (name == "--inject-file")
+        {
+            o.injectFile = takeValue();
+        }
         else if (name == "--help" || name == "-h")
         {
             noValue();
@@ -187,7 +191,7 @@ std::string cliUsage()
            "         [--coalesce-max-tokens N (64)]\n"
            "         [--diag-out DIR] [--segtime] [--log-level error|warning|info|debug (info)]\n"
            "         [--adapter PATH (libtrtllm_oeh_adapter.so beside this binary)] [--adapter-config JSON|PATH]\n"
-           "         [--port N (= --listen 0.0.0.0:N)] [--ready-file PATH] [--stats-dump PATH]\n"
+           "         [--port N (= --listen 0.0.0.0:N)] [--ready-file PATH] [--stats-dump PATH] [--inject-file PATH]\n"
            "Attach information is read from TLLM_EXECUTOR_ATTACH_INFO and TLLM_EXECUTOR_FRONTEND_ID; READY is\n"
            "written to the pipe in TLLM_FRONTEND_READY_FD.\n";
 }
