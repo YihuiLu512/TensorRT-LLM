@@ -32,6 +32,8 @@ namespace
 {
 
 constexpr int kLingerMs = 1000;
+//! How long one send to rank0 may block before d1-ipc-send looks at stop() again (a full pipe: rank0 not reading).
+constexpr int kSendRetryMs = 100;
 constexpr std::chrono::milliseconds kPollInterval{100};
 constexpr std::uint64_t kLogEveryNth = 1000;
 
@@ -148,6 +150,7 @@ void IpcChannel::sendLoop(std::shared_ptr<std::promise<void>> ready)
     {
         push = zmq::socket_t(mContext, zmq::socket_type::push);
         push.set(zmq::sockopt::linger, kLingerMs);
+        push.set(zmq::sockopt::sndtimeo, kSendRetryMs);
         push.connect(mConfig.requestAddr);
     }
     catch (zmq::error_t const& e)
@@ -171,14 +174,28 @@ void IpcChannel::sendLoop(std::shared_ptr<std::promise<void>> ready)
             mQueue.pop_front();
         }
         injectPoint(InjectSite::kSd); // one per frame handed to rank0 (a request or a cancellation)
-        try
+        // A send blocks only while the pipe to rank0 is full; it then returns after kSendRetryMs and is retried until
+        // it goes through or stop() is called, so stop() never waits on a rank0 that stopped reading.
+        while (true)
         {
-            push.send(zmq::buffer(frame), zmq::send_flags::none);
-            mCounters.framesSent.fetch_add(1);
-        }
-        catch (zmq::error_t const& e)
-        {
-            logEvent(LogLevel::kError, "ipc_send_failed", {{"error", e.what()}});
+            try
+            {
+                if (push.send(zmq::buffer(frame), zmq::send_flags::none))
+                {
+                    mCounters.framesSent.fetch_add(1);
+                    break;
+                }
+            }
+            catch (zmq::error_t const& e)
+            {
+                logEvent(LogLevel::kError, "ipc_send_failed", {{"error", e.what()}});
+                break;
+            }
+            if (mStopping.load())
+            {
+                logEvent(LogLevel::kWarning, "ipc_send_abandoned", {{"reason", "stopping while rank0 is not reading"}});
+                break;
+            }
         }
     }
 }

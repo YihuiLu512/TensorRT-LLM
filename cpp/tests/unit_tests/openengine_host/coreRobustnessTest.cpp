@@ -21,6 +21,7 @@
 #include "tensorrt_llm/openengine_host/coreControl.h"
 #include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
+#include "tensorrt_llm/openengine_host/ipcChannel.h"
 #include "tensorrt_llm/openengine_host/launcherControl.h"
 
 #include "openengine/v1/openengine.grpc.pb.h"
@@ -30,6 +31,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -267,6 +271,43 @@ TEST(LauncherControlShutdown, CallStartingDuringShutdownIsCancelled)
     EXPECT_EQ(result.calls.load(), 1);
     EXPECT_EQ(result.code.load(), 1);
     launcher.reset();
+}
+
+// rank0 does not read its request socket (here: nobody binds it), so the pipe fills and d1-ipc-send blocks in its
+// send. stop() must still return promptly instead of joining a thread blocked forever.
+TEST(IpcChannelStop, StopReturnsWhileRank0DoesNotRead)
+{
+    char dirTemplate[] = "/tmp/oehost-ipc-stop-XXXXXX";
+    ASSERT_NE(::mkdtemp(dirTemplate), nullptr);
+    std::string const dir = dirTemplate;
+    AttachConfig attach;
+    attach.requestAddr = "ipc://" + dir + "/request.sock"; // never bound: frames queue up to the high-water mark
+    attach.resultAddrs = {"ipc://" + dir + "/result_0.sock", "ipc://" + dir + "/result_1.sock"};
+    attach.hmacKey = std::string(32, 'k');
+    attach.frontendId = 1;
+    auto channel = std::make_unique<IpcChannel>(
+        attach, [](pkl::Document&&) {}, [] {}, /*verifyBeforeSend=*/false);
+    channel->start();
+    for (int i = 0; i < 5000; ++i)
+    {
+        ASSERT_TRUE(channel->submit("frame"));
+    }
+    // Let d1-ipc-send fill the pipe (1000 frames by default) and block on the next send.
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (channel->getCounters().framesSent.load() < 1000 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    std::this_thread::sleep_for(300ms);
+    EXPECT_LT(channel->getCounters().framesSent.load(), 5000U) << "the pipe never filled; the test proves nothing";
+    auto stopped = std::async(std::launch::async, [&channel] { channel->stop(); });
+    if (stopped.wait_for(3s) != std::future_status::ready)
+    {
+        ADD_FAILURE() << "IpcChannel::stop() still blocked after 3 s (d1-ipc-send stuck in a send)";
+        std::_Exit(1); // the blocked thread would hang the test process
+    }
+    channel.reset();
+    std::filesystem::remove_all(dir);
 }
 
 } // namespace
