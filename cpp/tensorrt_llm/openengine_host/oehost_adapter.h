@@ -115,11 +115,14 @@ extern "C"
         uint8_t const* stop_kind;      /* [n_events] OEH_STOP_*; read when finish == OEH_FINISH_STOP */
         int64_t const* stop_token;     /* [n_events] the matched eos or stop token id */
         uint32_t const* cached_tokens; /* [n_events] cached prompt tokens as of this event (the last event's value is
-                                          the request's usage.cached_prompt_tokens); may be NULL (0) */
+                                          the request's usage.cached_prompt_tokens, which the core always sets, 0
+                                          included); may be NULL (0) */
         uint32_t n_tokens;
         int32_t const* tokens;         /* [n_tokens] */
-        float const* logprob;          /* [n_tokens] TokenInfo.logprob; may be NULL */
-        uint32_t const* cand_off;      /* [n_tokens] index of the token's first candidate; NULL when no candidates */
+        float const* logprob;          /* [n_tokens] TokenInfo.logprob; may be NULL (no token has one). A NaN entry:
+                                          this token has no logprob (TokenInfo.logprob is not set) */
+        uint32_t const* cand_off;      /* [n_tokens] index of the token's first candidate; NULL when no candidates
+                                          (also valid with a non-NULL logprob: top_n = 0) */
         uint8_t const* cand_cnt;       /* [n_tokens] TokenInfo.candidates count; NULL when no candidates */
         int32_t const* cand_token;     /* candidate token ids */
         float const* cand_logprob;     /* candidate logprobs */
@@ -215,7 +218,11 @@ extern "C"
     enum
     {
         OEH_STATS_SAMPLE = 0, /* the adapter's part of a self-report line (diag.jsonl), merged into the host's object */
-        OEH_STATS_META = 1    /* the adapter's part of meta.json, merged into the host's object at startup */
+        OEH_STATS_META = 1    /* the adapter's part of meta.json, merged into the host's object at startup. Keys the
+                                 core reads: "generate_enabled" (bool, default true: false serves Generate as
+                                 UNIMPLEMENTED without calling prepare), "probe_token_id" (integer, default 1: the
+                                 prompt token of the Health inference probe), "probe_model" (string: the probe's
+                                 GenerateRequest.model when Health names none) */
     };
 
     /* ---------- Functions the adapter implements ---------- */
@@ -240,7 +247,9 @@ extern "C"
            Read-only, thread-safe. */
         int (*prepare)(void* self, uint64_t handle, oeh_bytes generate_request, oeh_bytes metadata,
             uint32_t* prompt_tokens, void** prepared, oeh_bytes* err);
-        /* Queues a prepared request; takes ownership of prepared. 0 on success; otherwise the request never ran. */
+        /* Queues a prepared request; takes ownership of prepared. 0 on success; otherwise the request never ran and
+           the return value is the gRPC status code the client gets (1..16; anything else: INTERNAL), with the message
+           "failed to submit the request to the engine". */
         int (*submit)(void* self, uint64_t handle, void* prepared);
         /* Frees a prepared request the host decided not to submit. */
         void (*discard)(void* self, void* prepared);
