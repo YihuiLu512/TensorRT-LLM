@@ -412,8 +412,17 @@ int main(int argc, char** argv)
                 {"abi_major", std::to_string(adapter.abiMajor)}, {"abi_minor", std::to_string(adapter.abiMinor)}});
 
         oeh::CoreRuntime runtime(adapter.table, generateConfig(opts));
+        // Declared before adapterStop: the adapter's threads reach the control plane through the engine-side hooks,
+        // so on every exit path the adapter stops before the control plane is destroyed.
+        oeh::CoreControl control(oeh::CoreControlConfig{}, &runtime, oeh::adapterControl(adapter.table),
+            [&engineSideGone](std::string const&)
+            {
+                engineSideGone.store(true);
+                requestShutdown(); // NOT_SERVING is already published; the drain cancels what is in flight
+            });
 
-        // Stops the adapter (its threads call into the runtime) before the runtime goes, on every exit path.
+        // Stops the adapter (its threads call into the runtime and, through the hooks, the control plane) before
+        // either goes, on every exit path.
         struct AdapterStop
         {
             oeh_adapter const* table;
@@ -434,12 +443,6 @@ int main(int argc, char** argv)
             }
         } adapterStop{adapter.table};
 
-        oeh::CoreControl control(oeh::CoreControlConfig{}, &runtime, oeh::adapterControl(adapter.table),
-            [&engineSideGone](std::string const&)
-            {
-                engineSideGone.store(true);
-                requestShutdown(); // NOT_SERVING is already published; the drain cancels what is in flight
-            });
         oeh::EngineSideHooks hooks;
         hooks.engineDead = [&control]
         {

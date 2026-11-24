@@ -68,6 +68,30 @@ if(TARGET oehost_host)
   oehost_host_test(oehostCapabilityPassthroughTest
                    capabilityPassthroughTest.cpp)
   oehost_host_test(oehostCoreRobustnessTest coreRobustnessTest.cpp)
+
+  # Process-level exit paths of the host, with a test adapter whose start()
+  # fails while one of its threads still reports into the host.
+  if(TARGET trtllm-openengine-host)
+    add_library(oehost_dying_start_adapter SHARED dyingStartAdapter.cpp)
+    target_include_directories(oehost_dying_start_adapter
+                               PRIVATE ${OEHOST_INCLUDE_ROOT})
+    target_link_libraries(oehost_dying_start_adapter PRIVATE Threads::Threads)
+    if(OEHOST_SANITIZE_FLAGS)
+      target_compile_options(oehost_dying_start_adapter
+                             PRIVATE ${OEHOST_SANITIZE_FLAGS})
+      target_link_options(oehost_dying_start_adapter PRIVATE
+                          ${OEHOST_SANITIZE_FLAGS})
+    endif()
+    oehost_test(oehostHostExitTest hostExitTest.cpp)
+    add_dependencies(oehostHostExitTest oehost_dying_start_adapter
+                     trtllm-openengine-host)
+    target_compile_definitions(
+      oehostHostExitTest
+      PRIVATE
+        OEH_TEST_HOST_BIN="$<TARGET_FILE:trtllm-openengine-host>"
+        OEH_TEST_DYING_START_ADAPTER="$<TARGET_FILE:oehost_dying_start_adapter>"
+    )
+  endif()
 endif()
 
 # RequestBuilder tests and the request corpus driver (only when the
