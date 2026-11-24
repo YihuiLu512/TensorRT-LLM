@@ -129,6 +129,9 @@ if(OEHOST_BUILD_HOST)
     PRIVATE $<TARGET_PROPERTY:oehost_trtllm,INTERFACE_INCLUDE_DIRECTORIES>)
   set_target_properties(oehost_hostcore PROPERTIES POSITION_INDEPENDENT_CODE ON)
   oehost_target_options(oehost_hostcore)
+  # The generated proto headers (shared by oehost_proto and oehost_proto_msgs)
+  # exist before any consumer compiles, whichever targets a build asks for.
+  add_dependencies(oehost_hostcore oehost_proto oehost_proto_msgs)
 
   # The TRT-LLM adapter's sources. Built twice: into libtrtllm_oeh_adapter.so
   # (with adapterShim.cpp in place of the core's logging and injection) and, for
@@ -147,6 +150,7 @@ if(OEHOST_BUILD_HOST)
                               oehost::zmq oehost::trtllm Threads::Threads)
   set_target_properties(oehost_trtllm_side PROPERTIES POSITION_INDEPENDENT_CODE
                                                       ON)
+  add_dependencies(oehost_trtllm_side oehost_proto oehost_proto_msgs)
   oehost_target_options(oehost_trtllm_side)
 
   # The S3 classes (GenerateRuntime, ControlPlane) over the core and the TRT-LLM
@@ -198,6 +202,7 @@ char const* const kBuiltinStartupRequests = R\"d1jsonl(@OEHOST_STARTUP_REQUESTS_
     list(APPEND OEHOST_REQUEST_SOURCES startupValidation.cpp
          ${_oehost_startup_cpp})
     add_library(oehost_request STATIC ${OEHOST_REQUEST_SOURCES})
+    add_dependencies(oehost_request oehost_proto oehost_proto_msgs)
     target_link_libraries(oehost_request PUBLIC oehost_host)
     set_target_properties(oehost_request PROPERTIES POSITION_INDEPENDENT_CODE
                                                     ON)
@@ -242,6 +247,8 @@ if(OEHOST_BUILD_HOST AND TARGET oehost_request)
     set_target_properties(trtllm_oeh_adapter PROPERTIES BUILD_RPATH
                                                         ${OEHOST_TRTLLM_RPATH})
   endif()
+
+  add_dependencies(trtllm_oeh_adapter oehost_proto oehost_proto_msgs)
 
   add_executable(trtllm-openengine-host main.cpp)
   target_link_libraries(trtllm-openengine-host PRIVATE oehost_hostcore)
