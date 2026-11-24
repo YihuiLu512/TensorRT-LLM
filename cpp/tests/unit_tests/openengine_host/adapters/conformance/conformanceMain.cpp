@@ -20,12 +20,18 @@
 //!   oehostAdapterConformanceTest [gtest flags] --adapter PATH [--adapter-config JSON|@FILE]
 //!       [--death-config JSON|@FILE] [--request-extra-hex HEX] [--max-tokens N] [--long-max-tokens N]
 //!       [--prompt-len N] [--terminal-timeout-ms MS] [--non-blocking-ms MS] [--expect-name NAME]
+//!       [--fixture NAME] [--fixture-config JSON|@FILE]
 //!
 //! Each flag also reads from the environment (OEH_CONFORMANCE_ADAPTER, OEH_CONFORMANCE_CONFIG,
 //! OEH_CONFORMANCE_DEATH_CONFIG, OEH_CONFORMANCE_REQUEST_EXTRA_HEX, OEH_CONFORMANCE_MAX_TOKENS, ...); the command line
 //! wins. Without either, the build's defaults are used (the null adapter of the same build, see CMakeLists.txt).
 //! --death-config names a config of the same adapter whose engine dies while streams are open (the null adapter:
-//! {"fault":{"dead_after_items":K}}); without it the engine-death tests are skipped.
+//! {"fault":{"dead_after_items":K}}); without it the engine-death tests are skipped unless the fixture kills the
+//! engine. --fixture names the engine-side environment the adapter needs (sessionFixture.h; e.g. "trtllm" in
+//! oehostTrtllmAdapterConformanceTest: a fake rank0 and launcher) and --fixture-config configures it (environment:
+//! OEH_CONFORMANCE_FIXTURE, OEH_CONFORMANCE_FIXTURE_CONFIG; "none" turns a compiled-in fixture off). Its default
+//! request fields apply when --request-extra-hex is not given. Without --fixture-config a compiled-in fixture runs
+//! nothing (exit 0), so a plain ctest run of that build passes without the machine-specific inputs.
 
 #include "adapterHarness.h"
 
@@ -41,13 +47,21 @@
 
 // Defaults: the null adapter of the same build (OEH_CONFORMANCE_DEFAULT_ADAPTER, set by CMakeLists.txt) with 1 ms
 // steps on two step threads, and its fault config for the engine-death tests.
-#if defined(OEH_CONFORMANCE_DEFAULT_ADAPTER)
+#if defined(OEH_CONFORMANCE_DEFAULT_FIXTURE)
+// A build whose default adapter needs a fixture: its configs depend on the machine (template bundle, S-ZR
+// templates), so they come from the command line or the environment.
+#define OEH_CONFORMANCE_DEFAULT_CONFIG ""
+#define OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG ""
+#elif defined(OEH_CONFORMANCE_DEFAULT_ADAPTER)
 #define OEH_CONFORMANCE_DEFAULT_CONFIG R"({"step_us":1000,"threads":2})"
 #define OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG R"({"step_us":1000,"threads":2,"fault":{"dead_after_items":200}})"
 #else
 #define OEH_CONFORMANCE_DEFAULT_ADAPTER ""
 #define OEH_CONFORMANCE_DEFAULT_CONFIG ""
 #define OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG ""
+#endif
+#if !defined(OEH_CONFORMANCE_DEFAULT_FIXTURE)
+#define OEH_CONFORMANCE_DEFAULT_FIXTURE ""
 #endif
 
 namespace
@@ -99,6 +113,10 @@ int main(int argc, char** argv)
     p.adapterConfig = OEH_CONFORMANCE_DEFAULT_CONFIG;
     p.deathConfig = OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG;
     std::string extraHex;
+    bool extraGiven = false;
+    std::string fixtureName = OEH_CONFORMANCE_DEFAULT_FIXTURE;
+    std::string fixtureConfig;
+    bool fixtureConfigGiven = false;
 
     struct Flag
     {
@@ -112,7 +130,12 @@ int main(int argc, char** argv)
         {"--adapter-config", "OEH_CONFORMANCE_CONFIG", [&](std::string const& v) { p.adapterConfig = textOrFile(v); }},
         {"--death-config", "OEH_CONFORMANCE_DEATH_CONFIG",
             [&](std::string const& v) { p.deathConfig = textOrFile(v); }},
-        {"--request-extra-hex", "OEH_CONFORMANCE_REQUEST_EXTRA_HEX", [&](std::string const& v) { extraHex = v; }},
+        {"--request-extra-hex", "OEH_CONFORMANCE_REQUEST_EXTRA_HEX",
+            [&](std::string const& v)
+            {
+                extraHex = v;
+                extraGiven = true;
+            }},
         {"--max-tokens", "OEH_CONFORMANCE_MAX_TOKENS",
             [&](std::string const& v) { p.maxTokens = static_cast<std::uint32_t>(std::stoul(v)); }},
         {"--long-max-tokens", "OEH_CONFORMANCE_LONG_MAX_TOKENS",
@@ -124,6 +147,13 @@ int main(int argc, char** argv)
         {"--non-blocking-ms", "OEH_CONFORMANCE_NON_BLOCKING_MS",
             [&](std::string const& v) { p.nonBlockingMs = std::stoi(v); }},
         {"--expect-name", "OEH_CONFORMANCE_EXPECT_NAME", [&](std::string const& v) { p.expectName = v; }},
+        {"--fixture", "OEH_CONFORMANCE_FIXTURE", [&](std::string const& v) { fixtureName = v; }},
+        {"--fixture-config", "OEH_CONFORMANCE_FIXTURE_CONFIG",
+            [&](std::string const& v)
+            {
+                fixtureConfig = textOrFile(v);
+                fixtureConfigGiven = true;
+            }},
     };
     try
     {
@@ -165,13 +195,35 @@ int main(int argc, char** argv)
             }
         }
         p.requestExtra = fromHex(extraHex);
+        if (!fixtureName.empty() && fixtureName != "none")
+        {
+            if (!fixtureConfigGiven)
+            {
+                // A plain ctest run of a build whose default adapter needs machine-specific inputs.
+                std::printf(
+                    "[ SKIPPED  ] the '%s' fixture needs --fixture-config (and the adapter its "
+                    "--adapter-config): nothing run\n",
+                    fixtureName.c_str());
+                return 0;
+            }
+            oeh::conformance::setActiveFixture(oeh::conformance::makeFixture(fixtureName, fixtureConfig));
+            if (!extraGiven)
+            {
+                p.requestExtra = oeh::conformance::activeFixture()->defaultRequestExtra();
+            }
+        }
     }
     catch (std::exception const& e)
     {
         std::fprintf(stderr, "oehostAdapterConformanceTest: %s\n", e.what());
         return 2;
     }
-    std::printf("[ ADAPTER  ] %s\n[ CONFIG   ] %s\n[ DEATH    ] %s\n", p.adapterPath.c_str(), p.adapterConfig.c_str(),
-        p.deathConfig.empty() ? "(none: engine-death tests skip)" : p.deathConfig.c_str());
+    auto const* fixture = oeh::conformance::activeFixture();
+    std::printf("[ ADAPTER  ] %s\n[ CONFIG   ] %s\n[ DEATH    ] %s\n[ FIXTURE  ] %s %s\n", p.adapterPath.c_str(),
+        p.adapterConfig.c_str(),
+        !p.deathConfig.empty()                                     ? p.deathConfig.c_str()
+            : fixture != nullptr && fixture->supportsEngineDeath() ? "(the fixture kills the engine)"
+                                                                   : "(none: engine-death tests skip)",
+        fixture != nullptr ? fixtureName.c_str() : "(none)", fixture != nullptr ? fixtureConfig.c_str() : "");
     return RUN_ALL_TESTS();
 }

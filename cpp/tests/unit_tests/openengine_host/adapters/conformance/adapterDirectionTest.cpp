@@ -788,16 +788,18 @@ TEST_F(AdapterTest, CallbacksComeFromRegisteredThreads)
 
 TEST_F(AdapterTest, EngineDeathIsReportedOnceAndEndsDelivery)
 {
-    if (params().deathConfig.empty())
+    bool const byFixture = activeFixture() != nullptr && activeFixture()->supportsEngineDeath();
+    if (params().deathConfig.empty() && !byFixture)
     {
-        GTEST_SKIP() << "no --death-config for this adapter";
+        GTEST_SKIP() << "no --death-config for this adapter and no fixture that kills its engine";
     }
     Session::Options o;
-    o.config = params().deathConfig;
+    o.config = params().deathConfig; // empty: the adapter's config, the fixture kills the engine side
+    o.engineDeath = byFixture;
     Session s(o);
     ASSERT_NO_FATAL_FAILURE(s.open());
     auto const handles = submitMany(s, 32, params().longMaxTokens);
-    ASSERT_TRUE(s.sink.waitDead(params().terminalTimeoutMs)) << "the death config did not kill the engine";
+    ASSERT_TRUE(s.sink.waitDead(params().terminalTimeoutMs)) << "the engine did not die (death config / fixture)";
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     EXPECT_EQ(s.sink.deadCalls.load(), 1u) << "on_engine_dead at most once (B-10)";
     EXPECT_EQ(s.sink.eventsAfterDead.load(), 0u) << "on_events after on_engine_dead (B-10)";

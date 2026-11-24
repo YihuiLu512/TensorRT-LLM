@@ -26,6 +26,7 @@
 #include <dlfcn.h>
 #include <future>
 #include <sstream>
+#include <stdexcept>
 #include <time.h>
 
 namespace oeh::conformance
@@ -65,6 +66,74 @@ SuiteParams& params()
 {
     static SuiteParams p;
     return p;
+}
+
+// ---------- Fixtures ----------
+
+namespace
+{
+
+std::map<std::string, FixtureFactory>& fixtureRegistry()
+{
+    static std::map<std::string, FixtureFactory> r;
+    return r;
+}
+
+std::unique_ptr<SessionFixture>& fixtureSlot()
+{
+    static std::unique_ptr<SessionFixture> f;
+    return f;
+}
+
+thread_local int tHostThreadDepth = 0;
+
+} // namespace
+
+bool registerFixture(std::string const& name, FixtureFactory factory)
+{
+    fixtureRegistry()[name] = std::move(factory);
+    return true;
+}
+
+std::unique_ptr<SessionFixture> makeFixture(std::string const& name, std::string const& config)
+{
+    auto const it = fixtureRegistry().find(name);
+    if (it == fixtureRegistry().end())
+    {
+        std::string known;
+        for (auto const& [n, f] : fixtureRegistry())
+        {
+            known += (known.empty() ? "" : ", ") + n;
+        }
+        throw std::runtime_error(
+            "unknown fixture '" + name + "' (this build has: " + (known.empty() ? "none" : known) + ")");
+    }
+    return it->second(config);
+}
+
+SessionFixture* activeFixture()
+{
+    return fixtureSlot().get();
+}
+
+void setActiveFixture(std::unique_ptr<SessionFixture> fixture)
+{
+    fixtureSlot() = std::move(fixture);
+}
+
+HostThreadScope::HostThreadScope()
+{
+    ++tHostThreadDepth;
+}
+
+HostThreadScope::~HostThreadScope()
+{
+    --tHostThreadDepth;
+}
+
+bool HostThreadScope::active() noexcept
+{
+    return tHostThreadDepth > 0;
 }
 
 void runWithDeadline(char const* what, int ms, std::function<void()> const& fn)
@@ -320,14 +389,18 @@ std::int64_t MockHost::cNow(void*)
     return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
 }
 
-std::uint64_t MockHost::cCallUnary(
-    void* ctx, char const* target, char const* method, oeh_bytes, std::int64_t, oeh_call_done done, void* doneCtx)
+std::uint64_t MockHost::cCallUnary(void* ctx, char const* target, char const* method, oeh_bytes request, std::int64_t,
+    oeh_call_done done, void* doneCtx)
 {
     auto* h = hostOf(ctx);
     h->unaryCalls.fetch_add(1);
     if (target == nullptr || method == nullptr || done == nullptr)
     {
         h->violations.add("call_unary with a null target, method or done");
+        return h->mNextCall.fetch_add(1);
+    }
+    if (h->fixture != nullptr && h->fixture->callUnary(target, method, view(request), done, doneCtx))
+    {
         return h->mNextCall.fetch_add(1);
     }
     // No engine-side service exists in the suite: every call fails as an unreachable target would.
@@ -440,7 +513,9 @@ void RecordingSink::checkThread(char const* where)
         afterStop.fetch_add(1);
         violations.add(std::string(where) + " after stop() returned");
     }
-    if (mHost != nullptr && !mHost->isRegistered(std::this_thread::get_id()))
+    // A host thread calling into the adapter (start(), a call_unary completion) may carry a callback; any other
+    // thread must be one the adapter named with register_thread.
+    if (mHost != nullptr && !HostThreadScope::active() && !mHost->isRegistered(std::this_thread::get_id()))
     {
         if (unregisteredThreadCalls.fetch_add(1) == 0)
         {
@@ -783,6 +858,13 @@ Session::Session(Options options)
     {
         mOptions.config = params().adapterConfig;
     }
+    if (auto* f = activeFixture())
+    {
+        FixtureOptions fixtureOptions;
+        fixtureOptions.engineDeath = mOptions.engineDeath;
+        mFixture = f->open(fixtureOptions);
+        host.fixture = mFixture.get();
+    }
 }
 
 Session::~Session()
@@ -794,6 +876,16 @@ Session::~Session()
     else if (mAdapter != nullptr && !mDone)
     {
         destroyOnly();
+    }
+    if (mFixture)
+    {
+        auto const line = mFixture->summary();
+        if (!line.empty())
+        {
+            std::printf("[ FIXTURE  ] %s\n", line.c_str());
+        }
+        host.fixture = nullptr;
+        mFixture.reset();
     }
 }
 
@@ -827,8 +919,16 @@ int Session::start(std::string& error)
 {
     oeh_bytes err{};
     int rc = 0;
-    runWithDeadline(
-        "start", params().terminalTimeoutMs, [&] { rc = mAdapter->start(mAdapter->self, sink.table(), &err); });
+    if (mFixture)
+    {
+        mFixture->beforeStart();
+    }
+    runWithDeadline("start", params().terminalTimeoutMs,
+        [&]
+        {
+            HostThreadScope scope; // the core's thread inside start()
+            rc = mAdapter->start(mAdapter->self, sink.table(), &err);
+        });
     if (rc != 0)
     {
         error = "start returned " + std::to_string(rc) + ": " + std::string(view(err));
@@ -838,6 +938,7 @@ int Session::start(std::string& error)
     if (mAdapter->on_serving != nullptr)
     {
         oeh_bytes err2{};
+        HostThreadScope scope;
         rc = mAdapter->on_serving(mAdapter->self, 50051, &err2);
         if (rc != 0)
         {
