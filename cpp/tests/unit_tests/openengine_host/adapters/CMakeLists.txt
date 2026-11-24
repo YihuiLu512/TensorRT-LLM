@@ -98,3 +98,41 @@ if(OEHOST_SANITIZE_FLAGS)
   target_link_options(broken_oeh_adapter PRIVATE ${OEHOST_SANITIZE_FLAGS})
 endif()
 add_dependencies(oehostAdapterConformanceTest broken_oeh_adapter)
+
+# The TRT-LLM adapter under the same suite (W30-REQUESTS R-4), with the "trtllm"
+# fixture (conformance/trtllmFixture.cpp): a fake rank0 per session that decodes
+# the adapter's request frames and replays the S-ZR response templates
+# (tools/szr), the attach environment, and a fake launcher behind call_unary.
+# Only in a tree that builds libtrtllm_oeh_adapter.so. Run it with
+# --adapter-config '{"template":"<bundle dir>"[,"launcher_endpoint":"fake:1"]}'
+# --fixture-config '{"templates":"<szr.templates.json>"}'.
+if(TARGET trtllm_oeh_adapter AND TARGET oehost_core)
+  set(_oehost_szr_dir
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tensorrt_llm/openengine_host/tools/szr
+  )
+  oehost_adapter_test(
+    oehostTrtllmAdapterConformanceTest
+    NO_GTEST_MAIN
+    SOURCES
+    conformance/conformanceMain.cpp
+    conformance/adapterHarness.cpp
+    conformance/adapterDirectionTest.cpp
+    conformance/coreDirectionTest.cpp
+    conformance/trtllmFixture.cpp
+    ${_oehost_szr_dir}/szrFrame.cpp
+    LIBS
+    gtest
+    oehost_core
+    oehost::zmq
+    oehost::json
+    OpenSSL::Crypto
+    Threads::Threads
+    ${CMAKE_DL_LIBS})
+  target_include_directories(oehostTrtllmAdapterConformanceTest
+                             PRIVATE ${_oehost_szr_dir})
+  add_dependencies(oehostTrtllmAdapterConformanceTest trtllm_oeh_adapter)
+  target_compile_definitions(
+    oehostTrtllmAdapterConformanceTest
+    PRIVATE OEH_CONFORMANCE_DEFAULT_ADAPTER="$<TARGET_FILE:trtllm_oeh_adapter>"
+            OEH_CONFORMANCE_DEFAULT_FIXTURE="trtllm")
+endif()

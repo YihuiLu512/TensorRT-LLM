@@ -22,6 +22,8 @@
 //! checks the B, A and K rules on what the adapter does. Nothing here knows a particular adapter: the adapter is
 //! named by --adapter / --adapter-config (conformanceMain.cpp).
 
+#include "sessionFixture.h"
+
 #include "tensorrt_llm/openengine_host/oehost_adapter.h"
 
 #include <atomic>
@@ -115,6 +117,8 @@ public:
 
     Violations violations;
     std::atomic<std::uint64_t> unaryCalls{0};
+    //! Serves call_unary when set (the session's fixture, e.g. a fake launcher); otherwise calls fail UNAVAILABLE.
+    FixtureInstance* fixture = nullptr;
 
 private:
     static void cLog(void* ctx, int level, oeh_bytes event, oeh_bytes fields);
@@ -160,7 +164,8 @@ struct StreamRecord
 //! The sink given to start(). Validates every batch (columns, bounds, error entries), keeps per-handle records,
 //! and counts rule violations: events of unknown handles, events after the terminal one, concurrent delivery of one
 //! handle (B-2), on_events after on_engine_dead (B-10), callbacks after stop() returned, calls from threads the
-//! adapter did not register (A-7), calls through fields beyond the sink's struct_size.
+//! adapter did not register and that are not host threads calling into it (HostThreadScope: start(), on_serving, a
+//! call_unary completion) (A-7), calls through fields beyond the sink's struct_size.
 class RecordingSink
 {
 public:
@@ -241,6 +246,7 @@ public:
         std::uint32_t hostStructSize = sizeof(oeh_host);
         std::uint32_t sinkStructSize = sizeof(oeh_sink);
         std::uint64_t firstHandle = 1;
+        bool engineDeath = false; //!< The fixture kills the engine side while streams are open (B-10).
     };
 
     Session();
@@ -290,6 +296,7 @@ public:
 
 private:
     Options mOptions;
+    std::unique_ptr<FixtureInstance> mFixture; //!< Outlives the adapter (destroyed after it).
     oeh_adapter const* mAdapter = nullptr;
     std::atomic<std::uint64_t> mNextHandle{1};
     bool mStarted = false;

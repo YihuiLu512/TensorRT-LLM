@@ -723,9 +723,24 @@ TEST_F(AdapterTest, StatsAreJsonObjects)
 
 // ---------- struct_size evolution (A-5) ----------
 
-void runShortTraffic(Session& s)
+//! allowRefusal: an adapter may refuse a table older than it needs (create returns NULL, or start fails, with an
+//! error text) instead of running without the missing fields; what it must never do is call through them.
+void runShortTraffic(Session& s, bool allowRefusal = false)
 {
-    ASSERT_NO_FATAL_FAILURE(s.open());
+    std::string error;
+    bool const created = s.create(error);
+    int const rc = created ? s.start(error) : -1;
+    if (!created || rc != 0)
+    {
+        if (!allowRefusal)
+        {
+            FAIL() << error;
+        }
+        EXPECT_FALSE(error.empty()) << "refused without an error text";
+        std::printf("[ STRUCT   ] refused: %s\n", error.c_str());
+        expectNoViolations(s);
+        return;
+    }
     auto const handles = submitMany(s, 8, params().maxTokens);
     expectEachEndsOnce(s, handles);
     auto const longs = submitMany(s, 4, params().longMaxTokens);
@@ -743,7 +758,7 @@ TEST_F(AdapterTest, OlderSinkWithoutHealthAndGone)
     Session::Options o;
     o.sinkStructSize = offsetof(oeh_sink, on_health); // a v1.0 draft sink: on_events and on_engine_dead only
     Session s(o);
-    runShortTraffic(s);
+    runShortTraffic(s, /*allowRefusal=*/true);
 }
 
 TEST_F(AdapterTest, OlderHostWithoutCallUnary)
@@ -751,7 +766,7 @@ TEST_F(AdapterTest, OlderHostWithoutCallUnary)
     Session::Options o;
     o.hostStructSize = offsetof(oeh_host, call_unary); // log, register_thread, inject_point, now_ns only
     Session s(o);
-    runShortTraffic(s);
+    runShortTraffic(s, /*allowRefusal=*/true);
 }
 
 TEST_F(AdapterTest, NewerSinkAndHost)
@@ -788,16 +803,18 @@ TEST_F(AdapterTest, CallbacksComeFromRegisteredThreads)
 
 TEST_F(AdapterTest, EngineDeathIsReportedOnceAndEndsDelivery)
 {
-    if (params().deathConfig.empty())
+    bool const byFixture = activeFixture() != nullptr && activeFixture()->supportsEngineDeath();
+    if (params().deathConfig.empty() && !byFixture)
     {
-        GTEST_SKIP() << "no --death-config for this adapter";
+        GTEST_SKIP() << "no --death-config for this adapter and no fixture that kills its engine";
     }
     Session::Options o;
-    o.config = params().deathConfig;
+    o.config = params().deathConfig; // empty: the adapter's config, the fixture kills the engine side
+    o.engineDeath = byFixture;
     Session s(o);
     ASSERT_NO_FATAL_FAILURE(s.open());
     auto const handles = submitMany(s, 32, params().longMaxTokens);
-    ASSERT_TRUE(s.sink.waitDead(params().terminalTimeoutMs)) << "the death config did not kill the engine";
+    ASSERT_TRUE(s.sink.waitDead(params().terminalTimeoutMs)) << "the engine did not die (death config / fixture)";
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     EXPECT_EQ(s.sink.deadCalls.load(), 1u) << "on_engine_dead at most once (B-10)";
     EXPECT_EQ(s.sink.eventsAfterDead.load(), 0u) << "on_events after on_engine_dead (B-10)";
