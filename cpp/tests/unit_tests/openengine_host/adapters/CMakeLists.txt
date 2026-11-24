@@ -79,15 +79,11 @@ oehost_adapter_test(
   Threads::Threads
   ${CMAKE_DL_LIBS})
 add_dependencies(oehostAdapterConformanceTest null_oeh_adapter)
-# Defaults: the null adapter of this build, 1 ms steps; its fault config for the
-# engine-death tests.
+# Default adapter: the null adapter of this build (its default configs are in
+# conformance/conformanceMain.cpp).
 target_compile_definitions(
   oehostAdapterConformanceTest
-  PRIVATE
-    OEH_CONFORMANCE_DEFAULT_ADAPTER="$<TARGET_FILE:null_oeh_adapter>"
-    OEH_CONFORMANCE_DEFAULT_CONFIG="{\"step_us\":1000,\"threads\":2}"
-    OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG="{\"step_us\":1000,\"threads\":2,\"fault\":{\"dead_after_items\":200}}"
-)
+  PRIVATE OEH_CONFORMANCE_DEFAULT_ADAPTER="$<TARGET_FILE:null_oeh_adapter>")
 
 # Negative controls: the null adapter with one deliberate defect per config,
 # linked without a version script (conformance/run_negative_controls.sh).

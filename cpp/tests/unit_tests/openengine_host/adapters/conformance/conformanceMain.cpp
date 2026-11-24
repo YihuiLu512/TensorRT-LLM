@@ -39,13 +39,14 @@
 #include <stdexcept>
 #include <string>
 
-#if !defined(OEH_CONFORMANCE_DEFAULT_ADAPTER)
+// Defaults: the null adapter of the same build (OEH_CONFORMANCE_DEFAULT_ADAPTER, set by CMakeLists.txt) with 1 ms
+// steps on two step threads, and its fault config for the engine-death tests.
+#if defined(OEH_CONFORMANCE_DEFAULT_ADAPTER)
+#define OEH_CONFORMANCE_DEFAULT_CONFIG R"({"step_us":1000,"threads":2})"
+#define OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG R"({"step_us":1000,"threads":2,"fault":{"dead_after_items":200}})"
+#else
 #define OEH_CONFORMANCE_DEFAULT_ADAPTER ""
-#endif
-#if !defined(OEH_CONFORMANCE_DEFAULT_CONFIG)
 #define OEH_CONFORMANCE_DEFAULT_CONFIG ""
-#endif
-#if !defined(OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG)
 #define OEH_CONFORMANCE_DEFAULT_DEATH_CONFIG ""
 #endif
 
