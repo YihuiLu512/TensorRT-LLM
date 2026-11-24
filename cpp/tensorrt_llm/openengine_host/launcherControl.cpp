@@ -146,6 +146,7 @@ bool LauncherControl::startCall(char const* method, std::string const& request, 
             }
             mCallsCv.notify_all();
         });
+    bool cancelNow = false;
     {
         std::lock_guard<std::mutex> lock(mCallsMutex);
         --mPendingStarts;
@@ -153,7 +154,14 @@ bool LauncherControl::startCall(char const* method, std::string const& request, 
         {
             slot->id = id;
             mCalls.insert(id);
+            // shutdown() closed the set while this call was starting and has not seen it: cancel it here, so that
+            // shutdown()'s wait ends with the call's completion instead of leaving it running.
+            cancelNow = mCallsClosed;
         }
+    }
+    if (cancelNow)
+    {
+        mHost.cancelCall(id);
     }
     mCallsCv.notify_all();
     return true;

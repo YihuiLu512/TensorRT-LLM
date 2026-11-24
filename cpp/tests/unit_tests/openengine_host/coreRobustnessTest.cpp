@@ -21,6 +21,7 @@
 #include "tensorrt_llm/openengine_host/coreControl.h"
 #include "tensorrt_llm/openengine_host/coreRuntime.h"
 #include "tensorrt_llm/openengine_host/hostServices.h"
+#include "tensorrt_llm/openengine_host/launcherControl.h"
 
 #include "openengine/v1/openengine.grpc.pb.h"
 
@@ -30,7 +31,9 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -163,6 +166,107 @@ TEST(CoreRuntimeEngineDeath, DeathBeforeInsertEndsTheStream)
     EXPECT_EQ(runtime.getTable().size(), 0U);
     services.shutdown(2000ms);
     runtime.stop();
+}
+
+//! An oeh_host whose call_unary never completes on its own (only cancel_call completes it, with CANCELLED), and
+//! which runs LauncherControl::shutdown() on another thread while the first call is still starting.
+struct RacingHost
+{
+    oeh_host table{};
+    LauncherControl* launcher = nullptr;
+    std::thread shutdownThread;
+    std::chrono::steady_clock::duration shutdownTook{};
+    std::mutex mutex;
+    oeh_call_done done = nullptr;
+    void* doneCtx = nullptr;
+    std::atomic<int> cancels{0};
+
+    RacingHost()
+    {
+        table.struct_size = sizeof(oeh_host);
+        table.ctx = this;
+        table.log = [](void*, int, oeh_bytes, oeh_bytes) {};
+        table.register_thread = [](void*, char const*) {};
+        table.inject_point = [](void*, int) {};
+        table.now_ns = [](void*) -> std::int64_t { return 0; };
+        table.call_unary = [](void* ctx, char const*, char const*, oeh_bytes, std::int64_t, oeh_call_done done,
+                               void* doneCtx) -> std::uint64_t
+        {
+            auto* h = static_cast<RacingHost*>(ctx);
+            {
+                std::lock_guard<std::mutex> lock(h->mutex);
+                h->done = done;
+                h->doneCtx = doneCtx;
+            }
+            h->shutdownThread = std::thread(
+                [h]
+                {
+                    auto const t0 = std::chrono::steady_clock::now();
+                    h->launcher->shutdown();
+                    h->shutdownTook = std::chrono::steady_clock::now() - t0;
+                });
+            // shutdown() closes the call set and waits for this start to finish before this returns the id.
+            std::this_thread::sleep_for(200ms);
+            return 1;
+        };
+        table.cancel_call = [](void* ctx, std::uint64_t) { static_cast<RacingHost*>(ctx)->complete(true); };
+    }
+
+    void complete(bool cancelled)
+    {
+        oeh_call_done d = nullptr;
+        void* c = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            std::swap(d, done);
+            std::swap(c, doneCtx);
+        }
+        if (cancelled)
+        {
+            cancels.fetch_add(1);
+        }
+        if (d != nullptr)
+        {
+            char const message[] = "cancelled";
+            d(c, 1, oeh_bytes{}, oeh_bytes{reinterpret_cast<std::uint8_t const*>(message), sizeof(message) - 1});
+        }
+    }
+};
+
+// A forwarded Control call that starts while LauncherControl::shutdown() runs is cancelled too: shutdown() returns
+// once the call completes (well before its 2 s give-up), and the call's done reports CANCELLED.
+TEST(LauncherControlShutdown, CallStartingDuringShutdownIsCancelled)
+{
+    RacingHost host;
+    LauncherControlConfig config;
+    config.launcherEndpoint = "127.0.0.1:1";
+    auto launcher = std::make_unique<LauncherControl>(config, &host.table);
+    host.launcher = launcher.get();
+
+    struct Result
+    {
+        std::atomic<int> calls{0};
+        std::atomic<int> code{-1};
+    } result;
+
+    bool const handled = launcher->control(
+        OEH_CONTROL_GET_SERVER_INFO, "", 0,
+        [](void* ctx, int code, oeh_bytes, oeh_bytes)
+        {
+            auto* r = static_cast<Result*>(ctx);
+            r->code.store(code);
+            r->calls.fetch_add(1);
+        },
+        &result);
+    EXPECT_TRUE(handled);
+    ASSERT_TRUE(host.shutdownThread.joinable());
+    host.shutdownThread.join();
+    EXPECT_EQ(host.cancels.load(), 1) << "the call that started during shutdown() was not cancelled";
+    EXPECT_LT(host.shutdownTook, 1500ms) << "shutdown() waited out its give-up instead of the call's completion";
+    host.complete(false); // completes the call if nothing cancelled it, before the launcher goes away
+    EXPECT_EQ(result.calls.load(), 1);
+    EXPECT_EQ(result.code.load(), 1);
+    launcher.reset();
 }
 
 } // namespace
