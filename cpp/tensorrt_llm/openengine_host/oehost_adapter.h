@@ -281,9 +281,11 @@ extern "C"
 
     /* The only symbol an adapter exports. config is the adapter's own configuration (JSON text, an object). Returns
        NULL on failure, with *err pointing to static storage of the adapter.
-       config holds the keys the host fills in ("template", "launcher_endpoint", "parent_pid", "log_level", "inject",
-       "segtime", "git_sha", "startup_fields"), then the host's --adapter-config object, which replaces them key by
-       key. An adapter ignores keys it does not know and gives no other meaning to these names. */
+       config holds the keys the host fills in ("parent_pid", "log_level", "inject", "segtime", "git_sha",
+       "startup_fields", and "template" and "launcher_endpoint" when given on the command line), then the host's
+       --adapter-config object, which replaces them key by key. An adapter accepts these keys whether or not it
+       uses them, does not require the two optional ones, and gives no other meaning to these names; it may reject
+       any other key it does not know. */
     typedef oeh_adapter const* (*oeh_adapter_create_fn)(
         uint32_t abi_major, oeh_bytes config, oeh_host const* host, oeh_bytes* err);
 
