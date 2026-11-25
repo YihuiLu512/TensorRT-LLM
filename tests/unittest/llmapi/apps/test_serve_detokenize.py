@@ -526,6 +526,32 @@ def test_min_tokens_holds_for_whitespace_the_decoder_holds(
     assert detokenizer.stop_match is None
 
 
+@pytest.mark.parametrize(
+    "include_stop_str_in_output, expected_text",
+    [
+        pytest.param(True, "a\nb\nc\n", id="kept"),
+        pytest.param(False, "a\nb\nc", id="cut"),
+    ],
+)
+def test_min_tokens_match_after_banned_occurrences(
+    tokenizer: TransformersTokenizer, include_stop_str_in_output: bool, expected_text: str
+) -> None:
+    """The match ends the text at the token that counts, not at an earlier banned occurrence.
+
+    An engine that does not ban the token before ``min_tokens`` generates it; those
+    occurrences are released as text and the later one that counts ends the output.
+    """
+    detokenizer = IncrementalDetokenizer(
+        tokenizer,
+        stop=["\n"],
+        min_tokens=4,
+        include_stop_str_in_output=include_stop_str_in_output,
+    )
+
+    assert "".join(_run(detokenizer, [[A, NEWLINE, B, NEWLINE, C, NEWLINE]])) == expected_text
+    assert detokenizer.stop_match == StopMatch("\n", 5, 1)
+
+
 def test_min_tokens_holds_for_a_banned_last_token(tokenizer: TransformersTokenizer) -> None:
     """A banned token completes no match, also as the output's last token."""
     detokenizer = IncrementalDetokenizer(tokenizer, stop=["\n"], min_tokens=5)

@@ -365,7 +365,11 @@ class IncrementalDetokenizer:
                     end += len(held)
                 full = (full + held)[: max(end, len(released))]
         for candidate in self._stop_strs:
-            position = full.find(candidate)
+            # Released text holds no stop string that counts, else the output
+            # would have ended there. A complete one in it was completed by a
+            # token generated before min_tokens (which LLM's sampler bans, so
+            # LLM's text never holds it) and is skipped.
+            position = full.find(candidate, max(0, len(released) - len(candidate) + 1))
             if position >= 0:
                 stop_str = candidate
                 keep = len(candidate) if self._include_stop_str_in_output else 0
