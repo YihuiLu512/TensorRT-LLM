@@ -383,7 +383,7 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
                 children = await asyncio.shield(spawn_fut)
                 stop_watch = _watch_attached_frontends(children)
                 logger.info(
-                    "All %d serve_engine.v1 frontends connected to %s; serving on %s:%d",
+                    "All %d serving frontends are connected to %s; serving on %s:%d",
                     num_frontends,
                     config.endpoint,
                     host,

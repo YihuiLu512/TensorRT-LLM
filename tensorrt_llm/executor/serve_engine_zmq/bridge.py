@@ -199,6 +199,9 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     # Stop fields
     if st.get("max_tokens") is not None:
         sp_kwargs["max_tokens"] = st["max_tokens"]
+    else:
+        # Preserve unset max_tokens=None instead of falling back to SamplingParams default (32).
+        sp_kwargs["max_tokens"] = None
     if st.get("min_tokens") is not None:
         sp_kwargs["min_tokens"] = st["min_tokens"]
     if st.get("end_id") is not None:
@@ -239,7 +242,12 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     if tensors.get("routed_experts"):
         sp_kwargs["return_routed_experts"] = True
     metrics = out.get("metrics") or {}
-    if metrics.get("timing") or metrics.get("time_breakdown") or metrics.get("decoding_stats"):
+    if (
+        metrics.get("perf")
+        or metrics.get("timing")
+        or metrics.get("time_breakdown")
+        or metrics.get("decoding_stats")
+    ):
         sp_kwargs["return_perf_metrics"] = True
 
     # Guided decoding
@@ -533,6 +541,16 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
     }
     if priority is not None:
         req_kwargs["priority"] = priority
+    if sp.return_perf_metrics or (
+        worker is not None
+        and getattr(getattr(worker, "llm_args", None), "return_perf_metrics", False)
+    ):
+        try:
+            from tensorrt_llm.bindings import steady_clock_now
+
+            req_kwargs["arrival_time"] = steady_clock_now()
+        except Exception:
+            pass
     gen_req = GenerationRequest(**req_kwargs)
     gen_req.set_id(int(dreq.handle))
     if kv_hints is not None:

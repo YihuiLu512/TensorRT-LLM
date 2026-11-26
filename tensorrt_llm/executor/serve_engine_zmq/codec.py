@@ -2640,6 +2640,38 @@ def _encode_timing(timing: Any) -> Any:
             msg.kv_blocks.missed = int(getattr(kvm, "num_missed_blocks", 0) or 0)
         return msg
 
+    # Native RequestEventTiming -> float seconds dict (from _build_perf_metrics_dict)
+    if isinstance(timing, Mapping):
+        try:
+            from tensorrt_llm.metrics.enums import RequestEventTiming
+
+            if RequestEventTiming.ARRIVAL_TIME in timing:
+                arr_s = float(timing.get(RequestEventTiming.ARRIVAL_TIME, 0.0) or 0.0)
+                sched_s = float(timing.get(RequestEventTiming.FIRST_SCHEDULED_TIME, 0.0) or 0.0)
+                ft_s = float(timing.get(RequestEventTiming.FIRST_TOKEN_TIME, 0.0) or 0.0)
+                lt_s = float(timing.get(RequestEventTiming.LAST_TOKEN_TIME, 0.0) or 0.0)
+                msg = pb.output_pb2.RequestTiming(
+                    host_accept_ns=int(arr_s * 1e9),
+                    queue_us=max(0, int((sched_s - arr_s) * 1e6)) if sched_s >= arr_s else 0,
+                    first_scheduled_us=max(0, int((sched_s - arr_s) * 1e6))
+                    if sched_s >= arr_s
+                    else 0,
+                    first_token_us=max(0, int((ft_s - arr_s) * 1e6)) if ft_s >= arr_s else 0,
+                    last_token_us=max(0, int((lt_s - arr_s) * 1e6)) if lt_s >= arr_s else 0,
+                )
+                kv_s = float(timing.get(RequestEventTiming.KV_CACHE_TRANSFER_START, 0.0) or 0.0)
+                kv_e = float(timing.get(RequestEventTiming.KV_CACHE_TRANSFER_END, 0.0) or 0.0)
+                if kv_s > 0:
+                    msg.kv_transfer_start_us = max(0, int((kv_s - arr_s) * 1e6))
+                if kv_e > 0:
+                    msg.kv_transfer_end_us = max(0, int((kv_e - arr_s) * 1e6))
+                kv_sz = timing.get(RequestEventTiming.KV_CACHE_SIZE, 0)
+                if kv_sz:
+                    msg.kv_transfer_bytes = int(kv_sz)
+                return msg
+        except Exception:
+            pass
+
     def get_f(k: str, d: Any = None) -> Any:
         return timing.get(k, d) if isinstance(timing, Mapping) else getattr(timing, k, d)
 

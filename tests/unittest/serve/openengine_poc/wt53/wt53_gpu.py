@@ -248,8 +248,40 @@ def server_info(server: Any) -> dict[str, Any]:
 
 
 def engine_server_info(server: Any) -> Any:
-    """The ``GetServerInfo`` of a chain worker's engine."""
+    """The ``GetServerInfo`` (or ``ControlService.GetInfo`` for serve_engine) of a chain worker's engine."""
     import grpc
+
+    if os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "openengine") == "serve_engine":
+        from types import SimpleNamespace
+
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+        from tensorrt_llm.serve.openengine_poc.metrics import KV_EVENT_HASH_ALGO_KEY
+
+        with grpc.insecure_channel(server._chain_handle.engine_endpoint) as channel:
+            resp = se_pb.control_pb2_grpc.ControlServiceStub(channel).GetInfo(
+                se_pb.control_pb2.GetInfoRequest(), timeout=30
+            )
+        caps = resp.capabilities
+        local_eps = []
+        for t in caps.disagg.rendezvous:
+            ep = t.endpoint
+            # Parse host:port (with optional scheme or IPv6 brackets)
+            addr = ep.split("://", 1)[1] if "://" in ep else ep
+            if addr.startswith("[") and "]:" in addr:
+                host, port_s = addr[1:].split("]:", 1)
+            elif ":" in addr:
+                host, port_s = addr.rsplit(":", 1)
+            else:
+                host, port_s = addr, "0"
+            local_eps.append(SimpleNamespace(host=host, port=int(port_s)))
+        return SimpleNamespace(
+            capacity=SimpleNamespace(
+                max_running_requests=int(caps.model.max_batch_size),
+                kv_block_size=int(caps.kv.tokens_per_block),
+            ),
+            extra={KV_EVENT_HASH_ALGO_KEY: caps.kv.hash_algo},
+            kv_connector=SimpleNamespace(local_endpoints=local_eps),
+        )
 
     from tensorrt_llm.grpc.openengine.bindings import openengine_pb2_grpc, server_pb2
 

@@ -11,6 +11,8 @@ import datetime
 import json
 import logging
 import math
+import os
+import re
 import signal
 import time
 import uuid
@@ -43,7 +45,7 @@ from .errors import (
 )
 from .frame_decoder import DecodedPromptLogprobs, DecodedRow, finish_reason_to_str
 from .handoff import signed_handoff_to_disaggregated_params
-from .postproc_pool import PostprocPool, create_postproc_pool
+from .postproc_pool import create_postproc_pool
 from .request_mapper import MappedRequest, RequestMapper
 from .session import RequestStream, SessionClient
 
@@ -366,6 +368,7 @@ class ServeEngineRequestOutput:
         mapped: MappedRequest,
         stream: RequestStream,
         disaggregated_params: Any = None,
+        _postproc_params: Any = None,
     ) -> None:
         self._facade = facade
         self.request_id = request_id
@@ -414,6 +417,170 @@ class ServeEngineRequestOutput:
 
         self._selected_outputs: list[Any] | None = None
         self._aborted = False
+        self._pp_session: Any = None
+        self._pp_results: asyncio.Queue[Any] | None = None
+        self._pp_tasks: list[asyncio.Task[Any]] = []
+        self._pp_closed = False
+        self._postproc_params = _postproc_params
+        if _postproc_params is not None and getattr(facade, "postproc_pool", None) is not None:
+            self._init_postproc_pool(_postproc_params)
+
+    def _init_postproc_pool(self, postproc_params: Any) -> None:
+        pool = self._facade.postproc_pool
+        if pool is None or not hasattr(pool, "open"):
+            return
+        max_tok = (
+            int(self._mapped.request.stop.max_tokens)
+            if self._mapped.request.stop.HasField("max_tokens")
+            else None
+        )
+        self._pp_session = pool.open(
+            self.id,
+            postproc_params,
+            self._sampling_params,
+            streaming=self._streaming,
+            num_outputs=self._n,
+            num_prompt_tokens=len(self.prompt_token_ids),
+            engine_stop_texts=bool(self._stop_strs),
+            max_tokens=[max_tok] * self._n,
+        )
+        self._pp_results = asyncio.Queue()
+        self._pp_tasks = [
+            asyncio.create_task(self._pp_feed(), name=f"se-pp-feed-{self.id}"),
+            asyncio.create_task(self._pp_drain(), name=f"se-pp-drain-{self.id}"),
+        ]
+
+    async def _pp_feed(self) -> None:
+        from tensorrt_llm.serve.openengine_poc.engine_client import (
+            KvSessionSpec,
+            OutputFinished,
+            PrefillReady,
+            PromptInfo,
+            TokenDelta,
+            TokenLogprob,
+            Usage,
+        )
+
+        assert self._pp_session is not None
+        assert self._pp_results is not None
+        try:
+            async for row in self._stream:
+                # Mirror lightweight request-level state on self for metrics & disagg inspection
+                self._apply_decoded_row(row)
+                if row.prompt_logprobs is not None:
+                    plp_objs = []
+                    for pos_idx, tid in enumerate(row.prompt_logprobs.ids):
+                        lp_val = row.prompt_logprobs.sampled[pos_idx]
+                        rk = (
+                            row.prompt_logprobs.rank[pos_idx]
+                            if row.prompt_logprobs.rank is not None
+                            else None
+                        )
+                        topk = (
+                            tuple(row.prompt_logprobs.topk[pos_idx])
+                            if row.prompt_logprobs.topk is not None
+                            else ()
+                        )
+                        plp_objs.append(TokenLogprob(int(tid), float(lp_val), rk, topk))
+                    self._pp_session.send(PromptInfo(token_logprobs=tuple(plp_objs)))
+                if row.tokens:
+                    lps = None
+                    if row.lp_sampled is not None:
+                        lps = tuple(
+                            TokenLogprob(
+                                int(tok),
+                                float(row.lp_sampled[i]),
+                                row.lp_rank[i] if row.lp_rank is not None else None,
+                                tuple(row.lp_topk[i]) if row.lp_topk is not None else (),
+                            )
+                            for i, tok in enumerate(row.tokens)
+                        )
+                    self._pp_session.send(
+                        TokenDelta(
+                            output_index=row.seq,
+                            token_ids=tuple(int(t) for t in row.tokens),
+                            logprobs=lps,
+                        )
+                    )
+                if (
+                    row.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+                    and row.handoff is not None
+                ):
+                    dp = self.disaggregated_params
+                    usage = Usage(
+                        prompt_tokens=len(self.prompt_token_ids),
+                        completion_tokens=0,
+                        cached_prompt_tokens=self.cached_tokens,
+                    )
+                    self._pp_session.send(
+                        PrefillReady(
+                            output_index=row.seq,
+                            kv_session=KvSessionSpec(
+                                session_id=str(getattr(dp, "ctx_request_id", "") or ""),
+                                transfer_backend="",
+                            ),
+                            usage=usage,
+                        )
+                    )
+                elif row.is_seq_final or row.finish != pb.common_pb2.FINISH_REASON_NOT_FINISHED:
+                    out = self._all_outputs.get(row.seq)
+                    reason = finish_reason_to_str(row.finish) or "length"
+                    if reason not in ("stop", "length", "cancelled", "timeout"):
+                        reason = "stop"
+                    stop_tok: int | None = None
+                    stop_txt: str | None = None
+                    eos_tok: int | None = None
+                    if row.finish == pb.common_pb2.FINISH_REASON_END_ID:
+                        eos_tok = (
+                            int(self._mapped.request.stop.end_id)
+                            if self._mapped.request.stop.HasField("end_id")
+                            else None
+                        )
+                    elif row.finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE:
+                        if 0 <= row.stop_index < len(self._stop_entries):
+                            lbl, _seq_toks = self._stop_entries[row.stop_index]
+                            if isinstance(lbl, int):
+                                stop_tok = lbl
+                            elif isinstance(lbl, str):
+                                stop_txt = lbl
+                    usage = Usage(
+                        prompt_tokens=len(self.prompt_token_ids),
+                        completion_tokens=len(out.token_ids) if out is not None else 0,
+                        cached_prompt_tokens=self.cached_tokens,
+                    )
+                    self._pp_session.send(
+                        OutputFinished(
+                            output_index=row.seq,
+                            reason=reason,
+                            eos_token_id=eos_tok,
+                            stop_token_id=stop_tok,
+                            stop_text=stop_txt,
+                            usage=usage,
+                        )
+                    )
+            if not self._pp_closed:
+                self._pp_closed = True
+                self._pp_session.close("cancelled" if self._aborted else "done")
+        except Exception as exc:
+            if not self._pp_closed:
+                self._pp_closed = True
+                self._pp_session.close("cancelled")
+            self._pp_results.put_nowait(exc)
+
+    async def _pp_drain(self) -> None:
+        assert self._pp_session is not None
+        assert self._pp_results is not None
+        try:
+            async for item in self._pp_session:
+                self._pp_results.put_nowait(item)
+                if item.is_final:
+                    if not self.finished:
+                        self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+                    break
+        except Exception as exc:
+            self._pp_results.put_nowait(exc)
+        finally:
+            self._pp_results.put_nowait(None)
 
     def _ensure_seq(self, seq_idx: int) -> tuple[Any, _SeqDetokenizer]:
         out = self._all_outputs.get(seq_idx)
@@ -472,6 +639,21 @@ class ServeEngineRequestOutput:
     async def __anext__(self) -> ServeEngineRequestOutput:
         if self.finished:
             raise StopAsyncIteration
+        if self._pp_results is not None:
+            item = await self._pp_results.get()
+            if item is None:
+                self.finished = True
+                raise StopAsyncIteration
+            if isinstance(item, BaseException):
+                self.error = str(item)
+                self.finished = True
+                if isinstance(item, EngineRequestError) and is_client_fault_error_code(item.code):
+                    raise ValueError(str(item)) from item
+                raise item
+            self.outputs[0]._postprocess_result = item.chunks
+            if item.is_final:
+                self.finished = True
+            return self
         try:
             while True:
                 row = await self._stream.__anext__()
@@ -686,19 +868,66 @@ class ServeEngineRequestOutput:
                 kv_cache_metrics=kv_m,
                 speculative_decoding=spec_m,
             )
-            cand: dict[str, Any] = {
-                "finish_reason": out.finish_reason,
-                "queue_time": t.queue_us / 1e6,
-                "ttft": t.first_token_us / 1e6,
-                "e2e": t.last_token_us / 1e6,
-                "prompt_tokens": int(fi.usage.prompt_tokens)
-                if fi.HasField("usage")
-                else len(self.prompt_token_ids),
-                "completion_tokens": len(out.token_ids),
-                "cached_tokens": int(fi.usage.cached_tokens)
-                if fi.HasField("usage")
-                else self.cached_tokens,
-            }
+
+        # Populate Prometheus-compatible metrics dict (MetricsCollector.log_request_metrics_dict)
+        # regardless of whether RequestTiming was requested, using wall-clock fallback if needed.
+        if out.finish_reason:
+            try:
+                from tensorrt_llm.metrics.collector import MetricsCollector
+                from tensorrt_llm.metrics.enums import MetricNames
+
+                finish_key: Any = MetricsCollector.labelname_finish_reason
+                cand: dict[Any, Any] = {finish_key: out.finish_reason}
+                if fi.HasField("timing"):
+                    t = fi.timing
+                    e2e_s = t.last_token_us / 1e6
+                    ttft_s = t.first_token_us / 1e6
+                    q_s = t.queue_us / 1e6
+                    sched_s = t.first_scheduled_us / 1e6
+                    if e2e_s > 0:
+                        cand[MetricNames.E2E] = e2e_s
+                    if ttft_s > 0:
+                        cand[MetricNames.TTFT] = ttft_s
+                    cand[MetricNames.REQUEST_QUEUE_TIME] = max(0.0, q_s)
+                    if ttft_s > sched_s:
+                        cand[MetricNames.PREFILL_TIME] = ttft_s - sched_s
+                    if e2e_s > ttft_s:
+                        cand[MetricNames.DECODE_TIME] = e2e_s - ttft_s
+                    if e2e_s > sched_s:
+                        cand[MetricNames.INFERENCE_TIME] = e2e_s - sched_s
+                    if len(out.token_ids) > 1 and e2e_s > ttft_s:
+                        cand[MetricNames.TPOT] = (e2e_s - ttft_s) / (len(out.token_ids) - 1)
+                else:
+                    now_s = time.time()
+                    e2e_s = max(0.0, now_s - self._arrival_time)
+                    if e2e_s > 0:
+                        cand[MetricNames.E2E] = e2e_s
+                    if self._first_token_wall_time is not None:
+                        ttft_s = max(0.0, self._first_token_wall_time - self._arrival_time)
+                        if ttft_s > 0:
+                            cand[MetricNames.TTFT] = ttft_s
+                prompt_toks = (
+                    int(fi.usage.prompt_tokens)
+                    if fi.HasField("usage") and fi.usage.prompt_tokens
+                    else len(self.prompt_token_ids)
+                )
+                gen_toks = len(out.token_ids)
+                cached_toks = (
+                    int(fi.usage.cached_tokens) if fi.HasField("usage") else self.cached_tokens
+                )
+                if out.index == 0:
+                    cand[MetricNames.PROMPT_TOKENS] = prompt_toks
+                    cand[MetricNames.PROMPT_CACHE_CACHED_TOKENS] = cached_toks
+                cand[MetricNames.GENERATION_TOKENS] = gen_toks
+                if fi.HasField("spec"):
+                    if fi.spec.drafted_per_pos and fi.spec.accepted_per_pos:
+                        cand[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = list(fi.spec.drafted_per_pos)
+                        cand[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = list(fi.spec.accepted_per_pos)
+                    elif fi.spec.total_drafted > 0:
+                        cand[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = [int(fi.spec.total_drafted)]
+                        cand[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = [int(fi.spec.total_accepted)]
+            except Exception:
+                cand = {"finished_reason": out.finish_reason}
             self.candidate_metrics.append(cand)
             self.metrics_dict.update(cand)
 
@@ -780,7 +1009,7 @@ class ServeEngineLLM:
         engine_lost_timeout: float = DEFAULT_ENGINE_LOST_TIMEOUT_S,
         health_poll_interval: float = HEALTH_POLL_SECONDS,
         on_engine_lost: Callable[[ServeEngineLLM], None] = _default_stop_frontend,
-        postproc_workers: int = 0,
+        postproc_workers: int | None = None,
         server_role: Any = None,
         check_tokenizer_fingerprint: bool = True,
         want_iteration_stats: bool = True,
@@ -823,13 +1052,28 @@ class ServeEngineLLM:
         self._kv_events_task: asyncio.Task[None] | None = None
         self._counter: Any = None
         try:
-            from tensorrt_llm.serve.openengine_poc.contracts import GenerateSentCounter
+            from tensorrt_llm.serve.openengine_poc.contracts import GenerateCounter
 
-            self._counter = GenerateSentCounter()
+            self._counter = GenerateCounter()
         except Exception:
             self._counter = None
 
-        self.postproc_pool: PostprocPool | None = create_postproc_pool(postproc_workers)
+        if postproc_workers is None:
+            postproc_workers = int(getattr(args, "num_postprocess_workers", 0) or 0)
+        self.postproc_pool: Any = None
+        if postproc_workers > 0:
+            pp_tok_dir = getattr(args, "postprocess_tokenizer_dir", None) or self._tokenizer_dir
+            try:
+                from tensorrt_llm.serve.openengine_poc import contracts as _oe_contracts
+
+                self.postproc_pool = _oe_contracts.create_postproc_pool(
+                    args,
+                    num_workers=int(postproc_workers),
+                    tokenizer_dir=pp_tok_dir,
+                )
+            except Exception as exc:
+                logger.warning("Could not create OpenEngine postproc pool (%s); falling back", exc)
+                self.postproc_pool = create_postproc_pool(int(postproc_workers))
 
     @classmethod
     def from_llm_args(
@@ -961,6 +1205,22 @@ class ServeEngineLLM:
                 self._tokenizer_dir or self._hf_model_dir or None,
                 strict=True,
             )
+
+        # Sync CAP-15 rendezvous into /server_info if not yet populated in SessionAccepted
+        if (
+            self._capabilities.capabilities.HasField("disagg")
+            and bool(self._capabilities.capabilities.disagg.transfer_backend)
+            and not self._capabilities.capabilities.disagg.rendezvous
+        ):
+            try:
+                info_resp = await self._control.get_info(timeout=self._control_timeout)
+                if (
+                    info_resp.capabilities.HasField("disagg")
+                    and info_resp.capabilities.disagg.rendezvous
+                ):
+                    self._capabilities.update(info_resp.capabilities)
+            except Exception:
+                pass
 
         # Build RequestMapper with negotiated capabilities & tokenizer
         reasoning_parser = (
@@ -1210,6 +1470,70 @@ class ServeEngineLLM:
                 fields["kv_cache_hash_algo"] = caps.kv.hash_algo
         return fields
 
+    def _dump_request_if_configured(self, req: Any, disaggregated_params: Any = None) -> None:
+        """Write a diagnostic JSON request dump when TRTLLM_OPENENGINE_REQUEST_DUMP_DIR is set."""
+        directory = os.environ.get("TRTLLM_OPENENGINE_REQUEST_DUMP_DIR")
+        if not directory:
+            return
+        try:
+            import hashlib
+
+            from google.protobuf import json_format
+
+            record = json_format.MessageToDict(req, preserving_proto_field_name=True)
+            # Populate OpenEngine-compatible convenience keys so existing disagg inspection
+            # helpers (`legs()` in _test_openengine_disagg_common.py) can inspect context/gen legs.
+            extra_compat: dict[str, Any] = dict(record.get("extra") or {})
+            phase = int(req.phase)
+            if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+                extra_compat["trtllm.request.request_type"] = "context_only"
+            elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                extra_compat["trtllm.request.request_type"] = "generation_only"
+            disagg_id = None
+            if req.HasField("disagg") and req.disagg.HasField("request_id"):
+                disagg_id = int(req.disagg.request_id)
+            elif disaggregated_params is not None:
+                disagg_id = getattr(disaggregated_params, "disagg_request_id", None)
+            if disagg_id is not None:
+                extra_compat["trtllm.request.disagg_request_id"] = int(disagg_id)
+            if extra_compat:
+                record["extra"] = extra_compat
+            if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                kv_compat = dict(record.get("kv") or {})
+                attrs: dict[str, Any] = {}
+                if disagg_id is not None:
+                    attrs["disagg_request_id"] = int(disagg_id)
+                if req.HasField("disagg") and req.disagg.HasField("handoff"):
+                    ho = pb.disagg_pb2.KvHandoff()
+                    try:
+                        ho.ParseFromString(req.disagg.handoff.handoff_bytes)
+                        if ho.disagg_request_id and "disagg_request_id" not in attrs:
+                            attrs["disagg_request_id"] = int(ho.disagg_request_id)
+                        if ho.HasField("ctx_engine_request_id"):
+                            attrs["ctx_request_id"] = int(ho.ctx_engine_request_id)
+                    except Exception:
+                        pass
+                kv_compat.setdefault("session", {"attributes_struct": attrs})
+                record["kv"] = kv_compat
+
+            toks = list(req.prompt_tokens)
+            tok_bytes = json.dumps(toks, separators=(",", ":")).encode("utf-8")
+            record["token_ids"] = {
+                "count": len(toks),
+                "bytes": len(tok_bytes),
+                "sha256": hashlib.sha256(tok_bytes).hexdigest(),
+            }
+            name = str(req.request_id or f"handle-{req.handle}")
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
+                name = hashlib.sha256(name.encode("utf-8")).hexdigest()
+            path = Path(directory) / f"{name}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial = path.with_name(f".{path.name}.partial")
+            partial.write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(partial, path)
+        except Exception as exc:
+            logger.warning("Could not write serve_engine request dump: %s", exc)
+
     def _record_generate_sent(self, phase: int) -> None:
         if self._counter is None:
             return
@@ -1375,6 +1699,7 @@ class ServeEngineLLM:
         return_time_breakdown: bool = False,
         return_decoding_stats: bool = False,
         request_id: str | None = None,
+        _postproc_params: Any = None,
         **_ignored: Any,
     ) -> ServeEngineRequestOutput:
         """Submit a request on the persistent SessionService.Stream and return ServeEngineRequestOutput."""
@@ -1431,6 +1756,7 @@ class ServeEngineLLM:
                 "Async blob upload required; use await generate_async_with_uploads() for large multimodal blobs"
             )
 
+        self._dump_request_if_configured(mapped.request, disaggregated_params)
         stream = self._session.submit(mapped.request, validate=False)
         self._record_generate_sent(int(mapped.request.phase))
         return ServeEngineRequestOutput(
@@ -1441,6 +1767,7 @@ class ServeEngineLLM:
             mapped=mapped,
             stream=stream,
             disaggregated_params=disaggregated_params,
+            _postproc_params=_postproc_params,
         )
 
     async def agenerate(
@@ -1466,6 +1793,7 @@ class ServeEngineLLM:
             max_request_bytes=max_req_bytes,
             **kwargs,
         )
+        self._dump_request_if_configured(mapped.request, kwargs.get("disaggregated_params"))
         stream = self._session.submit(mapped.request, validate=False)
         self._record_generate_sent(int(mapped.request.phase))
         return ServeEngineRequestOutput(
@@ -1476,6 +1804,7 @@ class ServeEngineLLM:
             mapped=mapped,
             stream=stream,
             disaggregated_params=kwargs.get("disaggregated_params"),
+            _postproc_params=kwargs.get("_postproc_params"),
         )
 
     # --- Stats, KV events, Transceiver state, Admin ---------------------------

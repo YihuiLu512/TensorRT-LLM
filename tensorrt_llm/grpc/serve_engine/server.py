@@ -296,6 +296,11 @@ class ServeEngineServer:
                 self._health_task = None
             await self._server.stop(grace=grace)
         finally:
+            if getattr(self._session, "_leg_durations_writer", None) is not None:
+                try:
+                    self._session._leg_durations_writer.close()
+                except Exception:
+                    pass
             self._blob_store.release_all()
         logger.info("ServeEngineServer stopped")
 

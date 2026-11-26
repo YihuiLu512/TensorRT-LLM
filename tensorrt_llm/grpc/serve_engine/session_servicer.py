@@ -180,10 +180,7 @@ async def _decode_media_items_for_llm(
         if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
             decoded = await _get_io(mod).async_load_bytes(bytes(src))
         elif src_kind == "url" and isinstance(src, str):
-            if src.startswith("data:"):
-                decoded = await _get_io(mod).async_load_base64(src)
-            else:
-                decoded = await _get_io(mod).async_load_url(src)
+            decoded = await _get_io(mod).async_load(src)
         else:
             decoded = src
         mod_list = mm_data.setdefault(mod, [])
@@ -553,6 +550,13 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         self._draining = False
         self._engine_dead = False
         self._engine_dead_reason = ""
+        self._leg_durations_writer: Any = None
+        try:
+            from tensorrt_llm.grpc.openengine.streaming import LegDurationsWriter
+
+            self._leg_durations_writer = LegDurationsWriter.from_llm(llm)
+        except Exception:
+            self._leg_durations_writer = None
 
     @property
     def capabilities(self) -> Any:
@@ -1409,6 +1413,20 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                     sess.enqueue_rows(batch_rows, iter_no)
 
                 if req_state.terminal_emitted:
+                    if (
+                        self._leg_durations_writer is not None
+                        and mapped.disaggregated_params is not None
+                    ):
+                        try:
+                            from tensorrt_llm.grpc.openengine.streaming import leg_durations_record
+
+                            rec = leg_durations_record(
+                                result, mapped.disaggregated_params, mapped.request_id
+                            )
+                            if rec is not None:
+                                self._leg_durations_writer.submit(rec)
+                        except Exception:
+                            pass
                     return
 
             # Stream ended without terminal row -> synthesize CANCELLED or ERROR.

@@ -874,6 +874,10 @@ def default_create_postproc_dispatch(generator: Any, *, is_visual_gen: bool) -> 
     # Read from the class, so that a mock or a delegating object is not taken for the facade.
     if getattr(type(generator), "postproc_host", False) is True:
         return DefaultPostprocDispatch(enabled=generator.postproc_pool is not None)
+    if os.environ.get("TLLM_SERVE_ENGINE_ZMQ", "off").strip().lower() == "strict":
+        # Strict serve_engine ZMQ mode streams raw columnar frames directly to the frontend
+        # without spawning worker-side pickle PostprocWorkers, so handlers run postprocessing.
+        return DefaultPostprocDispatch(enabled=False)
     return DefaultPostprocDispatch(enabled=generator.args.num_postprocess_workers > 0)
 
 

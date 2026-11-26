@@ -1709,6 +1709,14 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
+        if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                          "off").strip().lower() == "strict":
+            postproc_worker_config = PostprocWorkerConfig(
+                num_postprocess_workers=0,
+                postprocess_tokenizer_dir=postproc_worker_config.
+                postprocess_tokenizer_dir,
+                post_processor_hook=postproc_worker_config.post_processor_hook,
+            )
         # Deliberately skip GenerationExecutorProxy.__init__: it creates an
         # MPI session, launches workers, and registers the pre_shutdown
         # atexit hook that emits the engine shutdown sentinel.

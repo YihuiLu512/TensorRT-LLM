@@ -518,7 +518,22 @@ class CapabilitiesBuilder:
             except Exception:
                 engine_build = "dev"
 
-        max_seq_len = _positive_int(getattr(args, "max_seq_len", None), 4096)
+        raw_max_seq_len = getattr(args, "max_seq_len", None)
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            hf_cfg = getattr(llm, "_hf_model_config", None)
+            if hf_cfg is None:
+                hf_cfg = getattr(getattr(llm, "input_processor", None), "config", None)
+            for _cfg_attr in (
+                "max_position_embeddings",
+                "n_positions",
+                "max_seq_len",
+                "seq_length",
+            ):
+                _cand = getattr(hf_cfg, _cfg_attr, None) if hf_cfg is not None else None
+                if _cand is not None and int(_cand) > 0:
+                    raw_max_seq_len = int(_cand)
+                    break
+        max_seq_len = _positive_int(raw_max_seq_len, 0)
         max_num_tokens = _positive_int(getattr(args, "max_num_tokens", None), 8192)
         max_batch_size = _positive_int(getattr(args, "max_batch_size", None), 256)
         chunked_prefill = bool(getattr(args, "enable_chunked_prefill", True))
@@ -773,8 +788,8 @@ class CapabilitiesBuilder:
             cap_logprobs.max_top_k = _MAX_TOP_LOGPROBS
 
         # CAP-07 OutputTensorCapabilities
-        gather_context_logits = bool(getattr(args, "gather_context_logits", True))
-        gather_gen_logits = bool(getattr(args, "gather_generation_logits", True))
+        gather_context_logits = bool(getattr(args, "gather_context_logits", False))
+        gather_gen_logits = bool(getattr(args, "gather_generation_logits", False))
         enable_routed_experts = bool(getattr(args, "enable_return_routed_experts", False))
         cap_outputs = pb.capabilities_pb2.OutputTensorCapabilities(
             context_logits=gather_context_logits,
@@ -1009,11 +1024,30 @@ class CapabilitiesBuilder:
             phases = [pb.common_pb2.PHASE_AGGREGATED]
             schedule_styles = []
 
+        rendezvous_list: list[Any] = []
+        if disagg_enabled:
+            try:
+                getter = getattr(executor, "get_disaggregated_params", None)
+                dparams = getter() if callable(getter) else {}
+                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
+                if isinstance(raw_eps, str):
+                    raw_eps = [raw_eps]
+                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
+                for ep_str in raw_eps or ():
+                    if ep_str:
+                        t_msg = pb.capabilities_pb2.DisaggRendezvousTarget(endpoint=str(ep_str))
+                        if ctx_dp_rank is not None:
+                            t_msg.attention_dp_rank = int(ctx_dp_rank)
+                        rendezvous_list.append(t_msg)
+            except Exception:
+                pass
+
         cap_disagg = pb.capabilities_pb2.DisaggCapabilities(
             instance_id=instance_id,
             phases=phases,
             schedule_styles=schedule_styles,
             transfer_backend=transfer_backend,
+            rendezvous=rendezvous_list,
             handoff_ttl_ms=kv_timeout_ms if disagg_enabled else 0,
             kv_transfer_timeout_ms=kv_timeout_ms if disagg_enabled else 0,
             gen_max_wait_ms=(kv_timeout_ms + 30_000) if disagg_enabled else 0,

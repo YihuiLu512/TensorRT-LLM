@@ -723,9 +723,13 @@ class CapabilityCache:
             t = out.tensors
             oc = caps.outputs if caps.HasField("outputs") else None
             if t.context_logits and not (oc and oc.context_logits):
-                raise ValueError("output.tensors.context_logits is not supported by this engine")
+                raise ValueError(
+                    "return_context_logits (output.tensors.context_logits) is not supported by this engine"
+                )
             if t.generation_logits and not (oc and oc.generation_logits):
-                raise ValueError("output.tensors.generation_logits is not supported by this engine")
+                raise ValueError(
+                    "return_generation_logits (output.tensors.generation_logits) is not supported by this engine"
+                )
             if t.encoder_output and not (oc and oc.encoder_output):
                 raise ValueError("output.tensors.encoder_output is not supported by this engine")
             if t.routed_experts and not (oc and oc.routed_experts):

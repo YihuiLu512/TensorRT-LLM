@@ -131,25 +131,56 @@ def test_chat_template_kwargs(
     assert response.usage.prompt_tokens == expected_prompt_tokens
 
     if CHAIN:
-        from tensorrt_llm.grpc.openengine_conventions import (
-            compare_tokenizer_fingerprints,
-            compute_tokenizer_fingerprint,
-            model_capabilities_from_proto,
-        )
         from tensorrt_llm.tokenizer import TransformersTokenizer
 
-        control = _engine_control(server)
-        server_info = control.GetServerInfo(server_pb2.GetServerInfoRequest(), timeout=30)
-        model_info = control.GetModelInfo(model_pb2.GetModelInfoRequest(), timeout=30)
-        engine_fingerprint = model_capabilities_from_proto(
-            server_info, model_info
-        ).tokenizer_fingerprint
-        assert engine_fingerprint is not None
-        local = compute_tokenizer_fingerprint(TransformersTokenizer(tokenizer), model_path)
-        assert compare_tokenizer_fingerprints(local, engine_fingerprint) == []
+        if os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "openengine") == "serve_engine":
+            import grpc
+
+            from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+            from tensorrt_llm.serve.engine_client.capabilities import (
+                compare_tokenizer_fingerprint,
+                compute_local_tokenizer_fingerprint,
+            )
+
+            with grpc.insecure_channel(server._chain_handle.engine_endpoint) as ch:
+                info = se_pb.control_pb2_grpc.ControlServiceStub(ch).GetInfo(
+                    se_pb.control_pb2.GetInfoRequest(), timeout=30
+                )
+            eng_fp = info.capabilities.tokenizer
+            assert eng_fp.vocab_size > 0
+            local_fp = compute_local_tokenizer_fingerprint(
+                TransformersTokenizer(tokenizer), model_path
+            )
+            assert compare_tokenizer_fingerprint(local_fp, eng_fp) == []
+        else:
+            from tensorrt_llm.grpc.openengine_conventions import (
+                compare_tokenizer_fingerprints,
+                compute_tokenizer_fingerprint,
+                model_capabilities_from_proto,
+            )
+
+            control = _engine_control(server)
+            server_info = control.GetServerInfo(server_pb2.GetServerInfoRequest(), timeout=30)
+            model_info = control.GetModelInfo(model_pb2.GetModelInfoRequest(), timeout=30)
+            engine_fingerprint = model_capabilities_from_proto(
+                server_info, model_info
+            ).tokenizer_fingerprint
+            assert engine_fingerprint is not None
+            local = compute_tokenizer_fingerprint(TransformersTokenizer(tokenizer), model_path)
+            assert compare_tokenizer_fingerprints(local, engine_fingerprint) == []
 
 
 def _running_requests(server: RemoteOpenAIServer) -> int:
+    if os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "openengine") == "serve_engine":
+        import grpc
+
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        with grpc.insecure_channel(server._chain_handle.engine_endpoint) as ch:
+            load = se_pb.control_pb2_grpc.ControlServiceStub(ch).GetLoad(
+                se_pb.control_pb2.GetLoadRequest(), timeout=30
+            )
+            return int(load.running_requests)
     load = _engine_control(server).GetLoad(server_pb2.GetLoadRequest(), timeout=30)
     return load.running_requests
 

@@ -228,6 +228,14 @@ def applicable(expectations: Iterable[Expectation], nodeid: str, chain: str) -> 
     """The expectations for one test; more than one outcome-deciding entry is an error."""
     tid = short_id(nodeid)
     found = [e for e in expectations if e.matches(tid, chain)]
+    # Protocol v1 (trtllm.serve_engine.v1) natively supports beam search (max_beam_width > 1),
+    # so legacy OpenEngine STARTUP_REJECTED expectations for beam search do not apply.
+    if os.environ.get(cv.ENV_PROTOCOL, cv.PROTOCOL_OPENENGINE) == cv.PROTOCOL_SERVE_ENGINE:
+        found = [
+            e
+            for e in found
+            if not (e.kind == STARTUP_REJECTED and "beam" in (e.reason or "").lower())
+        ]
     for kinds in (OUTCOME_KINDS, (LEG_EXPECT,), (TIME_LIMIT,)):
         clashing = [e for e in found if e.kind in kinds]
         if len(clashing) > 1:

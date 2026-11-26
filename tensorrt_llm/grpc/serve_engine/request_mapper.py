@@ -87,6 +87,8 @@ class MappedSamplingParams:
     include_stop_str_in_output: bool = True
     detokenize: bool = False
     add_special_tokens: bool = False
+    stop: list[str] | None = None
+    bad: list[str] | None = None
     _stop_word_ids: list[list[int]] | None = None
     _bad_word_ids: list[list[int]] | None = None
     stop_token_ids: list[int] | None = None
@@ -791,18 +793,21 @@ class RequestMapper:
         )
 
         # Effective max_tokens derivation & clamping (REQ-40 / PI-04).
-        derived_max = max(1, max_seq_len - (len(prompt_tokens) // cp_size))
+        # When max_seq_len == 0 (unbounded/unspecified in capabilities), do not artificially clamp.
+        derived_max = (
+            max(1, max_seq_len - (len(prompt_tokens) // cp_size)) if max_seq_len > 0 else 0
+        )
         stop = req.stop
         if stop.HasField("max_tokens"):
             req_max = int(stop.max_tokens)
-            if req_max > derived_max:
+            if derived_max > 0 and req_max > derived_max:
                 effective_max_tokens = derived_max
                 max_tokens_clamped = True
             else:
                 effective_max_tokens = req_max
                 max_tokens_clamped = False
         else:
-            effective_max_tokens = derived_max
+            effective_max_tokens = derived_max if derived_max > 0 else 2048
             max_tokens_clamped = False
 
         end_id = int(stop.end_id)
@@ -824,15 +829,23 @@ class RequestMapper:
         if stop.HasField("min_tokens"):
             sp_kwargs["min_tokens"] = int(stop.min_tokens)
         if stop_sequences:
-            sp_kwargs["_stop_word_ids"] = stop_sequences
             single_stops = [s[0] for s in stop_sequences if len(s) == 1]
+            multi_stops = [s for s in stop_sequences if len(s) > 1]
             if single_stops:
                 sp_kwargs["stop_token_ids"] = single_stops
+            if multi_stops:
+                # Set non-None placeholder strings so SamplingParams._get_stop_words()
+                # includes _stop_word_ids (it checks `if self.stop is None: return words`).
+                sp_kwargs["stop"] = [""] * len(multi_stops)
+                sp_kwargs["_stop_word_ids"] = multi_stops
         if bad_sequences:
-            sp_kwargs["_bad_word_ids"] = bad_sequences
             single_bads = [s[0] for s in bad_sequences if len(s) == 1]
+            multi_bads = [s for s in bad_sequences if len(s) > 1]
             if single_bads:
                 sp_kwargs["bad_token_ids"] = single_bads
+            if multi_bads:
+                sp_kwargs["bad"] = [""] * len(multi_bads)
+                sp_kwargs["_bad_word_ids"] = multi_bads
 
         num_sequences = 1
         beam_width = 1

@@ -540,6 +540,30 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
         if self._lora_registry is not None and caps.HasField("lora"):
             del caps.lora.loaded[:]
             caps.lora.loaded.extend(self._lora_registry.list_adapters())
+        # Refresh CAP-15 rendezvous dynamically if transceiver became ready after startup.
+        if (
+            caps.HasField("disagg")
+            and bool(caps.disagg.transfer_backend)
+            and not caps.disagg.rendezvous
+        ):
+            try:
+                executor = getattr(self._llm, "_executor", None)
+                getter = getattr(executor, "get_disaggregated_params", None)
+                dparams = getter() if callable(getter) else {}
+                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
+                if isinstance(raw_eps, str):
+                    raw_eps = [raw_eps]
+                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
+                for ep_str in raw_eps or ():
+                    if ep_str:
+                        t_msg = caps.disagg.rendezvous.add(endpoint=str(ep_str))
+                        if ctx_dp_rank is not None:
+                            t_msg.attention_dp_rank = int(ctx_dp_rank)
+                if caps.disagg.rendezvous:
+                    del self._session.capabilities.disagg.rendezvous[:]
+                    self._session.capabilities.disagg.rendezvous.extend(caps.disagg.rendezvous)
+            except Exception:
+                pass
         return caps
 
     def _engine_is_healthy(self) -> bool:
