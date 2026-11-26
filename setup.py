@@ -216,6 +216,9 @@ package_data += [
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
+    'contracts/_generated/serve_engine/v1/*.pyi',
+    'contracts/serve_engine/v1/manifest.json',
+    'contracts/serve_engine/v1/proto/trtllm/serve_engine/v1/*.proto',
 ]
 
 
@@ -255,6 +258,8 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",
         "tensorrt_llm/grpc/openengine/proto/",
+        "tensorrt_llm/contracts/_generated/",
+        "tensorrt_llm/contracts/serve_engine/v1/proto/",
     ))
 
 
