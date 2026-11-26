@@ -9,7 +9,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import logging
 import os
 import shutil
 import signal
@@ -20,6 +19,8 @@ import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from tensorrt_llm.logger import logger
+
 from .facade import DEFAULT_CONTROL_TIMEOUT_S, DEFAULT_READY_TIMEOUT_S, ServeEngineLLM
 
 __all__ = [
@@ -27,8 +28,6 @@ __all__ = [
     "launch_frontends",
     "postproc_share",
 ]
-
-logger = logging.getLogger(__name__)
 
 _FRONTEND_ID_ENV = "TLLM_EXECUTOR_FRONTEND_ID"
 _MAX_UNIX_PATH = 107
@@ -383,11 +382,8 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
                 children = await asyncio.shield(spawn_fut)
                 stop_watch = _watch_attached_frontends(children)
                 logger.info(
-                    "All %d serving frontends are connected to %s; serving on %s:%d",
-                    num_frontends,
-                    config.endpoint,
-                    host,
-                    port,
+                    f"All {num_frontends} serving frontends are connected to {config.endpoint}; "
+                    f"serving on {host}:{port}"
                 )
                 await _serve_with_sigterm(server, config, sockets, sigterm)
             finally:

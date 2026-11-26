@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import dataclasses
 import datetime
 import json
-import logging
 import math
 import os
 import re
@@ -25,6 +25,7 @@ import grpc
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
+from tensorrt_llm.logger import logger
 
 from .blobs import BlobClient
 from .capabilities import CapabilityCache
@@ -59,12 +60,120 @@ __all__ = [
     "adapt_server",
 ]
 
-logger = logging.getLogger(__name__)
-
 DEFAULT_READY_TIMEOUT_S = 1800.0
 DEFAULT_CONTROL_TIMEOUT_S = 5.0
 DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
+
+_GENERATION_PATHS = frozenset(
+    {"/v1/completions", "/v1/chat/completions", "/v1/responses", "/v1/messages"}
+)
+
+
+@dataclasses.dataclass
+class _HttpRequest:
+    """One generation HTTP request being served; ``sent`` once a request was sent to the engine."""
+
+    sent: bool = False
+
+
+_HTTP_REQUEST: contextvars.ContextVar[_HttpRequest | None] = contextvars.ContextVar(
+    "serve_engine_http_request", default=None
+)
+
+
+def _http_bucket(body: bytes, msgpack: bool) -> str:
+    """Extract disaggregated request bucket from generation HTTP request body."""
+    from tensorrt_llm.grpc.openengine_conventions import (
+        BUCKET_AGGREGATED,
+        REQUEST_TYPE_CONTEXT_ONLY,
+        REQUEST_TYPE_GENERATION_ONLY,
+    )
+
+    try:
+        if msgpack:
+            import msgspec
+
+            payload = msgspec.msgpack.decode(body)
+        else:
+            payload = json.loads(body)
+    except Exception:
+        return BUCKET_AGGREGATED
+    if not isinstance(payload, dict):
+        return BUCKET_AGGREGATED
+    dp = payload.get("disaggregated_params")
+    req_type = dp.get("request_type") if isinstance(dp, dict) else None
+    if isinstance(req_type, str):
+        req_type = req_type.lower()
+    if req_type in (REQUEST_TYPE_CONTEXT_ONLY, REQUEST_TYPE_GENERATION_ONLY):
+        return req_type
+    return BUCKET_AGGREGATED
+
+
+class _CountGenerationRequests:
+    """ASGI middleware counting generation requests received by a worker frontend (CH-5)."""
+
+    def __init__(self, app: Any, facade: ServeEngineLLM) -> None:
+        self.app = app
+        self._facade = facade
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope["type"] != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") not in _GENERATION_PATHS
+            or not self._facade._counts_disaggregated()
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        from tensorrt_llm.grpc.openengine_conventions import (
+            SERVE_COUNTER_HTTP_RECEIVED_BUCKETS,
+            SERVE_COUNTER_HTTP_REJECTED,
+        )
+
+        msgpack = dict(scope.get("headers") or ()).get(b"x-trtllm-msgpack") == b"1"
+        chunks: list[bytes] = []
+        request = _HttpRequest()
+        received = False
+        ended = False
+
+        def count_received() -> None:
+            nonlocal received
+            if not received:
+                received = True
+                bucket = _http_bucket(b"".join(chunks), msgpack)
+                chunks.clear()
+                self._facade._count(SERVE_COUNTER_HTTP_RECEIVED_BUCKETS[bucket])
+
+        def count_end() -> None:
+            nonlocal ended
+            if not ended:
+                ended = True
+                count_received()
+                if not request.sent:
+                    self._facade._count(SERVE_COUNTER_HTTP_REJECTED)
+
+        async def receive_counting() -> Any:
+            message = await receive()
+            if message.get("type") == "http.request" and not received:
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    count_received()
+            return message
+
+        async def send_counting(message: Any) -> None:
+            if message.get("type") == "http.response.body" and not message.get("more_body", False):
+                count_end()
+            await send(message)
+
+        token = _HTTP_REQUEST.set(request)
+        try:
+            await self.app(scope, receive_counting, send_counting)
+        finally:
+            _HTTP_REQUEST.reset(token)
+            count_end()
+
 
 _ERROR_TYPES: dict[HTTPStatus, str] = {
     HTTPStatus.BAD_REQUEST: "BadRequestError",
@@ -417,6 +526,7 @@ class ServeEngineRequestOutput:
 
         self._selected_outputs: list[Any] | None = None
         self._aborted = False
+        self._stream_finished = False
         self._pp_session: Any = None
         self._pp_results: asyncio.Queue[Any] | None = None
         self._pp_tasks: list[asyncio.Task[Any]] = []
@@ -465,8 +575,9 @@ class ServeEngineRequestOutput:
         assert self._pp_results is not None
         try:
             async for row in self._stream:
-                # Mirror lightweight request-level state on self for metrics & disagg inspection
-                self._apply_decoded_row(row)
+                # Mirror lightweight request-level state on self for metrics & disagg inspection,
+                # without setting self.finished early (drained by __anext__ from _pp_results).
+                self._apply_decoded_row(row, mark_finished=False)
                 if row.prompt_logprobs is not None:
                     plp_objs = []
                     for pos_idx, tid in enumerate(row.prompt_logprobs.ids):
@@ -561,7 +672,9 @@ class ServeEngineRequestOutput:
             if not self._pp_closed:
                 self._pp_closed = True
                 self._pp_session.close("cancelled" if self._aborted else "done")
+            self._stream_finished = True
         except Exception as exc:
+            self._stream_finished = True
             if not self._pp_closed:
                 self._pp_closed = True
                 self._pp_session.close("cancelled")
@@ -574,7 +687,7 @@ class ServeEngineRequestOutput:
             async for item in self._pp_session:
                 self._pp_results.put_nowait(item)
                 if item.is_final:
-                    if not self.finished:
+                    if not self._stream_finished:
                         self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
                     break
         except Exception as exc:
@@ -650,7 +763,17 @@ class ServeEngineRequestOutput:
                 if isinstance(item, EngineRequestError) and is_client_fault_error_code(item.code):
                     raise ValueError(str(item)) from item
                 raise item
-            self.outputs[0]._postprocess_result = item.chunks
+            chunks = item.chunks
+            if item.is_final and self._disaggregated_params is not None:
+                from tensorrt_llm.serve.openai_protocol import to_disaggregated_params
+
+                dp = to_disaggregated_params(
+                    self.disaggregated_params or self._disaggregated_params
+                )
+                for choice in getattr(chunks, "choices", None) or ():
+                    if getattr(choice, "disaggregated_params", False) is None:
+                        choice.disaggregated_params = dp
+            self.outputs[0]._postprocess_result = chunks
             if item.is_final:
                 self.finished = True
             return self
@@ -675,7 +798,7 @@ class ServeEngineRequestOutput:
                 raise ValueError(str(exc)) from exc
             raise
 
-    def _apply_decoded_row(self, row: DecodedRow) -> bool:
+    def _apply_decoded_row(self, row: DecodedRow, *, mark_finished: bool = True) -> bool:
         self._snapshot_diffs()
         out, detok = self._ensure_seq(row.seq)
 
@@ -810,7 +933,8 @@ class ServeEngineRequestOutput:
                 self._apply_final_info(out, row.final_info, row.time_breakdown)
 
         if row.is_request_done:
-            self._finalize_request()
+            self._stream_finished = True
+            self._finalize_request(mark_finished=mark_finished)
 
         return True
 
@@ -962,8 +1086,9 @@ class ServeEngineRequestOutput:
                 "ctx_gpu_sample_ms": time_breakdown.ctx_gpu_sample_ms,
             }
 
-    def _finalize_request(self) -> None:
-        self.finished = True
+    def _finalize_request(self, *, mark_finished: bool = True) -> None:
+        if mark_finished:
+            self.finished = True
         all_seq = [self._all_outputs[i] for i in sorted(self._all_outputs)]
         # n / best_of selection: rank by cumulative_logprob descending when best_of > n (non-beam)
         if not self._use_beam and self._best_of > self._n and len(all_seq) > self._n:
@@ -1072,7 +1197,7 @@ class ServeEngineLLM:
                     tokenizer_dir=pp_tok_dir,
                 )
             except Exception as exc:
-                logger.warning("Could not create OpenEngine postproc pool (%s); falling back", exc)
+                logger.warning(f"Could not create OpenEngine postproc pool ({exc}); falling back")
                 self.postproc_pool = create_postproc_pool(int(postproc_workers))
 
     @classmethod
@@ -1182,8 +1307,7 @@ class ServeEngineLLM:
             self._capabilities.update(self._server_info_cache.capabilities)
         except grpc.aio.AioRpcError as exc:
             logger.debug(
-                "GetInfo before SessionOpen failed (%s); relying on SessionAccepted",
-                exc.code().name,
+                f"GetInfo before SessionOpen failed ({exc.code().name}); relying on SessionAccepted"
             )
 
         self._session = SessionClient(
@@ -1257,7 +1381,7 @@ class ServeEngineLLM:
             try:
                 self._counter.start()
             except Exception as exc:
-                logger.warning("Could not start ServeEngineLLM generate_sent counter: %s", exc)
+                logger.warning(f"Could not start ServeEngineLLM generate_sent counter: {exc}")
         if start_health_watcher:
             self._health_task = asyncio.create_task(self._watch_health(), name="se-health-watcher")
         if subscribe_kv_events:
@@ -1303,7 +1427,7 @@ class ServeEngineLLM:
             self._healthy = False
 
     def _mark_engine_lost(self, reason: str) -> None:
-        logger.error("ServeEngineLLM lost engine %s: %s", self.endpoint, reason)
+        logger.error(f"ServeEngineLLM lost engine {self.endpoint}: {reason}")
         self._healthy = False
         self._executor._set_fatal_error(RuntimeError(reason))
         if self._on_engine_lost is not None:
@@ -1486,16 +1610,34 @@ class ServeEngineLLM:
             extra_compat: dict[str, Any] = dict(record.get("extra") or {})
             phase = int(req.phase)
             if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
-                extra_compat["trtllm.request.request_type"] = "context_only"
+                extra_compat["request_type"] = "context_only"
             elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
-                extra_compat["trtllm.request.request_type"] = "generation_only"
+                extra_compat["request_type"] = "generation_only"
             disagg_id = None
             if req.HasField("disagg") and req.disagg.HasField("request_id"):
                 disagg_id = int(req.disagg.request_id)
             elif disaggregated_params is not None:
                 disagg_id = getattr(disaggregated_params, "disagg_request_id", None)
             if disagg_id is not None:
-                extra_compat["trtllm.request.disagg_request_id"] = int(disagg_id)
+                extra_compat["disagg_request_id"] = str(int(disagg_id))
+            if phase == pb.common_pb2.PHASE_GENERATION_ONLY and req.HasField("queue_age_us"):
+                extra_compat["orig_elapsed_s"] = req.queue_age_us / 1_000_000.0
+            if req.HasField("scheduling"):
+                if req.scheduling.conversation_id:
+                    extra_compat["conversation_id"] = req.scheduling.conversation_id
+                sched_compat: dict[str, Any] = {}
+                if req.scheduling.agent_hierarchy:
+                    sched_compat["agent_hierarchy"] = [
+                        [str(n.role), int(n.id)] for n in req.scheduling.agent_hierarchy
+                    ]
+                if sched_compat:
+                    extra_compat["trtllm.scheduling"] = sched_compat
+            if req.HasField("thinking_budget"):
+                extra_compat["trtllm.thinking_token_budget"] = {
+                    "budget": int(req.thinking_budget.budget),
+                    "start_token_ids": list(req.thinking_budget.start_tokens),
+                    "end_token_ids": list(req.thinking_budget.end_tokens),
+                }
             if extra_compat:
                 record["extra"] = extra_compat
             if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
@@ -1532,28 +1674,46 @@ class ServeEngineLLM:
             partial.write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
             os.replace(partial, path)
         except Exception as exc:
-            logger.warning("Could not write serve_engine request dump: %s", exc)
+            logger.warning(f"Could not write serve_engine request dump: {exc}")
+
+    def _counts_disaggregated(self) -> bool:
+        """Whether disaggregated serving counters (buckets, http_received, http_rejected) are active."""
+        caps = self._capabilities.capabilities
+        if not caps.HasField("disagg"):
+            return False
+        return bool(caps.disagg.transfer_backend) or any(
+            p in (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.common_pb2.PHASE_GENERATION_ONLY)
+            for p in caps.disagg.phases
+        )
+
+    def _count(self, key: str, count: int = 1) -> None:
+        if self._counter is None or not self._counts_disaggregated():
+            return
+        try:
+            self._counter.add(key, count)
+        except Exception:
+            pass
 
     def _record_generate_sent(self, phase: int) -> None:
+        http_req = _HTTP_REQUEST.get()
+        if http_req is not None:
+            http_req.sent = True
         if self._counter is None:
             return
-        bucket = "aggregated"
-        if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
-            bucket = "context_only"
-        elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
-            bucket = "generation_only"
+        bucket: str | None = None
+        if self._counts_disaggregated():
+            bucket = "aggregated"
+            if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+                bucket = "context_only"
+            elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                bucket = "generation_only"
         try:
             self._counter.increment(1, bucket=bucket)
         except Exception:
             pass
 
     def _record_prefill_ready_received(self) -> None:
-        if self._counter is None:
-            return
-        try:
-            self._counter.add("prefill_ready_received", 1)
-        except Exception:
-            pass
+        self._count("prefill_ready_received", 1)
 
     def engine_block(self) -> dict[str, Any]:
         caps = self._capabilities.capabilities
@@ -2023,3 +2183,5 @@ def adapt_server(server: Any, facade: ServeEngineLLM) -> None:
                 )
 
         server._validate_internal_disagg_request = validate_refusing_unverifiable_sig
+
+    app.add_middleware(_CountGenerationRequests, facade=facade)

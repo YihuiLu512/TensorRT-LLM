@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import logging
 import os
 import socket
 from collections.abc import Sequence
 from typing import Any
+
+from tensorrt_llm.logger import logger
 
 from .facade import DEFAULT_CONTROL_TIMEOUT_S, DEFAULT_READY_TIMEOUT_S, ServeEngineLLM, adapt_server
 
@@ -18,8 +19,6 @@ __all__ = [
     "adapt_server",
     "launch_engine_client_server",
 ]
-
-logger = logging.getLogger(__name__)
 
 
 def _bind_socket(host: str, port: int) -> socket.socket:
@@ -124,7 +123,7 @@ def launch_engine_client_server(
             gc.disable()
         try:
             await facade.start(wait_ready=True, subscribe_kv_events=True)
-            logger.info("Serving serve_engine.v1 engine at %s on %s:%d", endpoint, host, port)
+            logger.info(f"Serving serve_engine.v1 engine at {endpoint} on {host}:{port}")
             await server(host, port, sockets=sockets)
         finally:
             await facade.aclose()
