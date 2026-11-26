@@ -526,6 +526,40 @@ def test_min_tokens_holds_for_whitespace_the_decoder_holds(
     assert detokenizer.stop_match is None
 
 
+@pytest.mark.parametrize(
+    "stop, ids, min_tokens, include_stop_str_in_output, expected_text",
+    [
+        pytest.param(["\n"], [A, NEWLINE, B, NEWLINE, C, NEWLINE], 4, True, "a\nb\nc\n", id="kept"),
+        pytest.param(["\n"], [A, NEWLINE, B, NEWLINE, C, NEWLINE], 4, False, "a\nb\nc", id="cut"),
+        pytest.param(["\n"], [A, NEWLINE, NEWLINE], 2, True, "a\n\n", id="kept_right_after"),
+        pytest.param(["\n", "\n\n"], [A, NEWLINE, NEWLINE], 2, False, "a\n", id="cut_after_held"),
+    ],
+)
+def test_min_tokens_match_after_banned_occurrences(
+    tokenizer: TransformersTokenizer,
+    stop: list[str],
+    ids: list[int],
+    min_tokens: int,
+    include_stop_str_in_output: bool,
+    expected_text: str,
+) -> None:
+    """The match ends the text at the token that counts, not at an earlier banned occurrence.
+
+    An engine that does not ban the token before ``min_tokens`` generates it;
+    those occurrences are taken in as text, released or held back, and the
+    later one that counts ends the output.
+    """
+    detokenizer = IncrementalDetokenizer(
+        tokenizer,
+        stop=stop,
+        min_tokens=min_tokens,
+        include_stop_str_in_output=include_stop_str_in_output,
+    )
+
+    assert "".join(_run(detokenizer, [ids])) == expected_text
+    assert detokenizer.stop_match == StopMatch("\n", len(ids) - 1, 1)
+
+
 def test_min_tokens_holds_for_a_banned_last_token(tokenizer: TransformersTokenizer) -> None:
     """A banned token completes no match, also as the output's last token."""
     detokenizer = IncrementalDetokenizer(tokenizer, stop=["\n"], min_tokens=5)

@@ -14,7 +14,7 @@ import subprocess  # nosec B404
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 from tensorrt_llm.llmapi.mpi_session import split_mpi_env
@@ -74,6 +74,7 @@ def _spawn_attached_frontends(
     cancelled: threading.Event | None = None,
     report_failure: Callable[[int, str, str], None] | None = None,
     affinity_sockets: dict[int, socket.socket] | None = None,
+    command: Sequence[str] | None = None,
 ) -> list:
     """Spawn num_frontends - 1 attached serving frontend processes.
 
@@ -92,6 +93,10 @@ def _spawn_attached_frontends(
     affinity_sockets maps a frontend id to the affinity socket the launcher
     bound for it (_frontend_affinity_sockets). Each child inherits its own
     socket; the launcher closes its copy and removes it from the dict.
+
+    command is each child's argument vector; by default the children re-exec
+    this command line. A different program attaches through the same
+    environment and READY pipe.
     """
     from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 
@@ -114,6 +119,7 @@ def _spawn_attached_frontends(
         cancelled=cancelled,
         report_failure=report_failure,
         affinity_sockets=affinity_sockets,
+        command=command,
     )
 
 
@@ -124,14 +130,17 @@ def _spawn_frontend_group(
     cancelled: threading.Event | None = None,
     report_failure: Callable[[int, str, str], None] | None = None,
     affinity_sockets: dict[int, socket.socket] | None = None,
+    command: Sequence[str] | None = None,
 ) -> list:
     """Spawn num_frontends - 1 frontend processes and wait until each is READY.
 
-    Each child re-execs this trtllm-serve command line with ``extra_env`` and
-    its frontend id (TLLM_EXECUTOR_FRONTEND_ID); what makes it an attached
-    frontend is up to ``extra_env``. Readiness, failure handling and
-    affinity_sockets work as described in _spawn_attached_frontends.
+    Each child runs ``command`` (by default it re-execs this trtllm-serve
+    command line) with ``extra_env`` and its frontend id
+    (TLLM_EXECUTOR_FRONTEND_ID); what makes it an attached frontend is up to
+    ``extra_env``. Readiness, failure handling and affinity_sockets work as
+    described in _spawn_attached_frontends.
     """
+    argv = [sys.executable] + sys.argv if command is None else list(command)
     children, ready_fds = [], []
     try:
         for frontend_id in range(1, num_frontends):
@@ -150,7 +159,7 @@ def _spawn_frontend_group(
                 env["TLLM_FRONTEND_AFFINITY_FD"] = str(affinity_sock.fileno())
                 pass_fds.append(affinity_sock.fileno())
             try:
-                child = subprocess.Popen([sys.executable] + sys.argv, env=env, pass_fds=pass_fds)  # nosec B603
+                child = subprocess.Popen(argv, env=env, pass_fds=pass_fds)  # nosec B603
             finally:
                 # The child now holds the only write end; its exit before
                 # READY surfaces as EOF on read_fd.

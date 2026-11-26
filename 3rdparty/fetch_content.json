@@ -83,6 +83,14 @@
       "git_shallow": true
     },
     {
+      "name": "grpc",
+      "git_repository": "https://github.com/grpc/grpc",
+      "git_tag": "v1.84.0",
+      "git_shallow": true,
+      "git_submodules_recurse": true,
+      "source_subdir": "dont-add-this-project-with-add-subdirectory"
+    },
+    {
       "name": "json",
       "git_repository": "https://github.com/nlohmann/json",
       "git_tag": "v3.12.0",

@@ -339,9 +339,12 @@ class IncrementalDetokenizer:
         ``LLM`` decodes the output tokens, without the stop tokens unless they
         are kept, then looks for the stop strings in the text in request order
         and cuts the text at the first occurrence of the first one found,
-        which becomes the reported stop. Returns the end as a position in the
-        text, which this method also makes the held text; already released
-        text stays.
+        which becomes the reported stop. An occurrence that ends in the text
+        this class had already taken in before the matching token is skipped:
+        it was completed by a token generated before ``min_tokens``, which
+        ``LLM``'s sampler bans, so ``LLM``'s text never holds it. Returns the
+        end as a position in the text, which this method also makes the held
+        text; already released text stays.
         """
         if not self._detokenize:
             return self._released_len, stop_str
@@ -352,6 +355,9 @@ class IncrementalDetokenizer:
             spaces_between_special_tokens=self._spaces_between_special_tokens,
         )
         released = self.text
+        # The text taken in before the matching token, released or held. It
+        # holds no stop string that counts, else the output would have ended.
+        taken_in = self._released_len + len(self._unreleased)
         if not full.startswith(released):
             # The incremental decode disagrees with the full one: cut the incremental text.
             # Text the decoder holds back is taken as the latest decoded token's.
@@ -365,7 +371,7 @@ class IncrementalDetokenizer:
                     end += len(held)
                 full = (full + held)[: max(end, len(released))]
         for candidate in self._stop_strs:
-            position = full.find(candidate)
+            position = full.find(candidate, max(0, taken_in - len(candidate) + 1))
             if position >= 0:
                 stop_str = candidate
                 keep = len(candidate) if self._include_stop_str_in_output else 0

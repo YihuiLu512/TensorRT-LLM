@@ -418,3 +418,7 @@ endif()
 if(BUILD_FLASH_MLA)
   add_subdirectory(flash_mla)
 endif()
+
+if(BUILD_OPENENGINE_HOST)
+  add_subdirectory(openengine_host)
+endif()
