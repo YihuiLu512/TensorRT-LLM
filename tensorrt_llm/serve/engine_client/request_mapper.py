@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import errno
 import json
 import math
 import mimetypes
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
@@ -412,7 +415,7 @@ class RequestMapper:
         # MultimodalInput (REQ-10..17)
         keepalives: list[Any] = []
         if multimodal_input:
-            keepalives = await self._fill_multimodal(req, multimodal_input)
+            keepalives = await self._fill_multimodal(req, multimodal_input, handle=handle)
 
         if validate:
             self._caps.validate_request(req, max_request_bytes=max_request_bytes)
@@ -979,12 +982,19 @@ class RequestMapper:
             if isinstance(ts, str) and ts and ts.isascii() and ts.isprintable():
                 req.trace.tracestate = ts
 
-    async def _fill_multimodal(self, req: Any, mm_in: Mapping[str, Any]) -> list[Any]:
+    async def _fill_multimodal(
+        self, req: Any, mm_in: Mapping[str, Any], *, handle: int = 0
+    ) -> list[Any]:
         """Populate Request.mm in either MEDIA or PREPROCESSED mode (REQ-10..17 + CAP-20)."""
         keepalives: list[Any] = []
         mode_raw = mm_in.get("mode")
         if mode_raw is None:
-            if mm_in.get("items") or mm_in.get("model_inputs") or mm_in.get("embeddings"):
+            if (
+                mm_in.get("items")
+                or mm_in.get("model_inputs")
+                or mm_in.get("embeddings")
+                or mm_in.get("multi_modal_embeddings")
+            ):
                 mode = pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
             elif mm_in.get("media") or mm_in.get("multi_modal_data"):
                 mode = pb.request_pb2.MULTIMODAL_MODE_MEDIA
@@ -1070,14 +1080,30 @@ class RequestMapper:
                     mi_proto.f64_list.values.extend(float(x) for x in val)
                 else:
                     ref, ka = await self._make_input_tensor_ref(
-                        val, supported_deliv=supported_deliv, max_inline=max_inline
+                        val, supported_deliv=supported_deliv, max_inline=max_inline, handle=handle
                     )
                     if ka is not None:
                         keepalives.append(ka)
                     mi_proto.tensor.CopyFrom(ref)
                 mm_proto.model_inputs.append(mi_proto)
 
-            for idx, emb in enumerate(mm_in.get("embeddings") or ()):
+            raw_embeddings = mm_in.get("embeddings")
+            if raw_embeddings is None and mm_in.get("multi_modal_embeddings") is not None:
+                mme = mm_in["multi_modal_embeddings"]
+                if isinstance(mme, Mapping):
+                    flat_embs: list[Any] = []
+                    for _mod, items in mme.items():
+                        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                            flat_embs.extend(items)
+                        else:
+                            flat_embs.append(items)
+                    raw_embeddings = flat_embs
+                elif isinstance(mme, Sequence) and not isinstance(mme, (str, bytes)):
+                    raw_embeddings = list(mme)
+                else:
+                    raw_embeddings = [mme]
+
+            for idx, emb in enumerate(raw_embeddings or ()):
                 if isinstance(emb, Mapping):
                     item_index = int(emb.get("item_index", idx))
                     tensor_val = emb["tensor"]
@@ -1085,7 +1111,10 @@ class RequestMapper:
                     item_index = idx
                     tensor_val = emb
                 ref, ka = await self._make_input_tensor_ref(
-                    tensor_val, supported_deliv=supported_deliv, max_inline=max_inline
+                    tensor_val,
+                    supported_deliv=supported_deliv,
+                    max_inline=max_inline,
+                    handle=handle,
                 )
                 if ka is not None:
                     keepalives.append(ka)
@@ -1138,6 +1167,7 @@ class RequestMapper:
         *,
         supported_deliv: list[int],
         max_inline: int,
+        handle: int = 0,
     ) -> tuple[Any, Any | None]:
         if isinstance(tensor, pb.common_pb2.TensorRef):
             return tensor, None
@@ -1148,6 +1178,7 @@ class RequestMapper:
             max_inline_bytes=max_inline,
             prefer_shm=self._prefer_shm,
             allow_cuda_ipc=self._allow_cuda_ipc,
+            handle=handle,
         )
 
     def _expand_multi_modal_data_to_media_list(
@@ -1249,11 +1280,95 @@ class RequestMapper:
             mi.url = url
             return mi
         if scheme in ("", "file"):
-            # Local path: check MIME guess and pass as URL or read bytes if requested
+            # K31: Enforce TRTLLM_MEDIA_ALLOWED_LOCAL_PATH on the frontend and upload bytes
+            # (inline or BlobService.UploadBlob) rather than forwarding local paths to the engine.
             if not mi.mime_type:
                 guessed, _ = mimetypes.guess_type(parsed.path or url)
                 if guessed:
                     mi.mime_type = guessed
-            mi.url = url
+            raw = _read_allowed_local_media_bytes(url)
+            if max_inline > 0 and len(raw) > max_inline and self._blob_client is not None:
+                loc = await self._blob_client.upload_blob(raw)
+                mi.blob.CopyFrom(loc)
+            else:
+                mi.data = raw
             return mi
         raise ValueError(f"Unsupported media URL scheme: {scheme!r}")
+
+
+_MAX_LOCAL_MEDIA_BYTES = 256 << 20
+
+
+def _read_allowed_local_media_bytes(url: str) -> bytes:
+    """Read a local media file strictly under TRTLLM_MEDIA_ALLOWED_LOCAL_PATH."""
+    try:
+        from tensorrt_llm.inputs.media_io import open_allowed_local_media
+
+        fd = open_allowed_local_media(url)
+    except ImportError:
+        fd = _open_allowed_local_media_fallback(url)
+
+    try:
+        chunks: list[bytes] = []
+        remaining = _MAX_LOCAL_MEDIA_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError as exc:
+        raise ValueError(f"Local media file could not be read: {url!r}") from exc
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > _MAX_LOCAL_MEDIA_BYTES:
+        raise ValueError(f"Local media file exceeds maximum allowed size: {url!r}")
+    return raw
+
+
+def _open_allowed_local_media_fallback(url: str) -> int:
+    """Pure-stdlib equivalent of media_io.open_allowed_local_media for CPU-only environments."""
+    refused = ValueError(
+        "Local media paths are not accepted by this server. Send the media as "
+        "an http(s) or base64 data URL, or start the server with "
+        "TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=<directory> to allow files under that directory."
+    )
+    allowed_root = os.environ.get("TRTLLM_MEDIA_ALLOWED_LOCAL_PATH", "")
+    if not allowed_root:
+        raise refused
+    parsed = urlparse(url)
+    if parsed.scheme == "file" and parsed.netloc not in ("", "localhost"):
+        raise refused
+    root = os.path.realpath(allowed_root)
+    if not os.path.isdir(root):
+        raise refused
+    path_str = unquote(parsed.path) if parsed.scheme == "file" else url
+    resolved = os.path.realpath(path_str)
+    try:
+        if os.path.commonpath([root, resolved]) != root:
+            raise refused
+    except ValueError as exc:
+        raise refused from exc
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise refused from exc
+        raise ValueError(f"Local media file could not be read: {url!r}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Local media path is not a regular file: {url!r}")
+        if st.st_size > _MAX_LOCAL_MEDIA_BYTES:
+            raise ValueError(f"Local media file exceeds maximum allowed size: {url!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd

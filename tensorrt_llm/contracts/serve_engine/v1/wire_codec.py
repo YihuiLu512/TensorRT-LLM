@@ -11,8 +11,11 @@ import array
 import dataclasses
 import hashlib
 import hmac
+import logging
 import mmap
 import os
+import re
+import stat
 import struct
 import sys
 import tempfile
@@ -21,6 +24,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import bindings as pb
+
+logger = logging.getLogger(__name__)
+
+_SHM_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CUDA_IPC_HANDLE_BYTES = 64
 
 # RowFlag bit constants matching common.proto RowFlag
 ROW_FLAG_NONE = 0
@@ -521,19 +529,39 @@ def inline_tensor_to_tensor(msg: Any, *, prefer_torch: bool = True) -> Any:
     return raw_bytes_to_tensor(msg.dtype, list(msg.shape), msg.data, prefer_torch=prefer_torch)
 
 
-def _shm_path_for_name(name: str) -> Path:
-    clean = name.lstrip("/")
+def _shm_root_dir() -> Path:
     shm_root = Path("/dev/shm")
     if shm_root.is_dir() and os.access(shm_root, os.W_OK):
-        return shm_root / clean
-    return Path(tempfile.gettempdir()) / clean
+        return shm_root
+    return Path(tempfile.gettempdir())
+
+
+def _shm_path_for_name(name: str) -> Path:
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"Invalid SHM name: {name!r}")
+    if "\x00" in name:
+        raise ValueError(f"Invalid SHM name containing NUL byte: {name!r}")
+    # Strip at most one leading '/' (POSIX shm_open convention); reject any other separators.
+    clean = name[1:] if name.startswith("/") else name
+    if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
+        raise ValueError(f"Invalid SHM segment name (path traversal rejected): {name!r}")
+    if not _SHM_SAFE_BASENAME_RE.match(clean):
+        raise ValueError(f"Invalid SHM segment name characters: {name!r}")
+    root = _shm_root_dir().resolve()
+    candidate = root / clean
+    if candidate.parent.resolve() != root:
+        raise ValueError(f"SHM path escapes root directory: {name!r}")
+    return candidate
 
 
 def write_shm_bytes(raw: bytes, *, prefix: str = "trtllm_se_") -> Any:
     """Write raw bytes to a shared-memory file and return common_pb2.ShmLocation."""
     name = f"/{prefix}{os.getpid()}_{uuid.uuid4().hex}"
     path = _shm_path_for_name(name)
-    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
     try:
         if raw:
             os.ftruncate(fd, len(raw))
@@ -546,27 +574,62 @@ def write_shm_bytes(raw: bytes, *, prefix: str = "trtllm_se_") -> Any:
 
 def read_shm_bytes(loc: Any, *, unlink: bool = False) -> bytes:
     path = _shm_path_for_name(loc.name)
-    if loc.size == 0:
-        if unlink:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        return b""
-    with open(path, "rb") as f:
-        f.seek(loc.offset)
-        data = f.read(loc.size)
+    offset = int(loc.offset)
+    size = int(loc.size)
+    if offset < 0 or size < 0:
+        raise ValueError(f"Invalid SHM bounds: offset={offset}, size={size}")
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(path), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"SHM target is not a regular file: {loc.name!r}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"SHM segment {loc.name!r} uid={st.st_uid} does not match current uid={os.getuid()}"
+            )
+        if offset + size > st.st_size:
+            raise ValueError(
+                f"SHM slice [{offset}:{offset + size}] exceeds segment size {st.st_size}"
+            )
+        if size == 0:
+            data = b""
+        else:
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                f.seek(offset)
+                data = f.read(size)
+                if len(data) != size:
+                    raise ValueError(f"SHM short read: got {len(data)} bytes, expected {size}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
     if unlink:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        unlink_shm(loc)
     return data
 
 
 def unlink_shm(loc: Any) -> None:
+    path = _shm_path_for_name(loc.name)
     try:
-        _shm_path_for_name(loc.name).unlink()
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing to unlink non-regular SHM path: {loc.name!r}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise PermissionError(
+            f"Refusing to unlink SHM segment {loc.name!r} owned by uid={st.st_uid}"
+        )
+    try:
+        path.unlink()
     except FileNotFoundError:
         pass
 
@@ -578,32 +641,33 @@ def make_cuda_ipc_ref(tensor: Any) -> tuple[Any, Any] | None:
     """
     if not (hasattr(tensor, "is_cuda") and tensor.is_cuda):
         return None
+    t = tensor.detach().contiguous()
+    storage = t.untyped_storage()
     try:
-        t = tensor.detach().contiguous()
-        storage = t.untyped_storage()
         # _share_cuda_() tuple:
         # (device, handle, size, offset, ref_cnt_handle, ref_cnt_offset, event_handle, sync)
         info = storage._share_cuda_()
-        dev_idx = int(info[0])
-        mem_handle = bytes(info[1])
-        offset_bytes = int(info[3]) + int(t.storage_offset()) * int(t.element_size())
-        event_handle = bytes(info[6]) if info[6] else b""
-        dt = dtype_from_tensor(t)
-        ref = pb.common_pb2.TensorRef(
-            dtype=dt,
-            shape=[int(d) for d in t.shape],
-            cuda_ipc=pb.common_pb2.CudaIpcLocation(
-                device=dev_idx,
-                mem_handle=mem_handle,
-                offset=offset_bytes,
-                size=t.numel() * t.element_size(),
-                event_handle=event_handle,
-            ),
-            device=f"cuda:{dev_idx}",
-        )
-        return ref, t
-    except Exception:
+    except RuntimeError as exc:
+        logger.debug("CUDA IPC _share_cuda_ unavailable: %s", exc)
         return None
+    dev_idx = int(info[0])
+    mem_handle = bytes(info[1])
+    offset_bytes = int(info[3]) + int(t.storage_offset()) * int(t.element_size())
+    event_handle = bytes(info[6]) if info[6] else b""
+    dt = dtype_from_tensor(t)
+    ref = pb.common_pb2.TensorRef(
+        dtype=dt,
+        shape=[int(d) for d in t.shape],
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+            device=dev_idx,
+            mem_handle=mem_handle,
+            offset=offset_bytes,
+            size=t.numel() * t.element_size(),
+            event_handle=event_handle,
+        ),
+        device=dev_idx,
+    )
+    return ref, t
 
 
 def open_cuda_ipc_ref(ref: Any) -> Any:
@@ -611,20 +675,51 @@ def open_cuda_ipc_ref(ref: Any) -> Any:
     import torch
 
     loc = ref.cuda_ipc
-    info = DTYPE_INFO[ref.dtype]
+    info = DTYPE_INFO.get(int(ref.dtype))
+    if info is None:
+        raise ValueError(f"Unsupported DType enum for CUDA IPC: {ref.dtype}")
+    dev_idx = int(loc.device)
+    dev_count = torch.cuda.device_count()
+    if dev_idx < 0 or dev_idx >= dev_count:
+        raise ValueError(f"CUDA IPC device {dev_idx} out of range [0, {dev_count})")
+    if len(loc.mem_handle) != _CUDA_IPC_HANDLE_BYTES:
+        raise ValueError(
+            f"CUDA IPC mem_handle must be {_CUDA_IPC_HANDLE_BYTES} bytes, got {len(loc.mem_handle)}"
+        )
+    if len(loc.event_handle) not in (0, _CUDA_IPC_HANDLE_BYTES):
+        raise ValueError(
+            f"CUDA IPC event_handle must be 0 or {_CUDA_IPC_HANDLE_BYTES} bytes, "
+            f"got {len(loc.event_handle)}"
+        )
+    offset = int(loc.offset)
+    size = int(loc.size)
+    if offset < 0 or size < 0:
+        raise ValueError(f"Invalid CUDA IPC bounds: offset={offset}, size={size}")
+    numel = 1
+    for d in ref.shape:
+        di = int(d)
+        if di < 0:
+            raise ValueError(f"Invalid negative dimension in CUDA IPC shape: {list(ref.shape)}")
+        numel *= di
+    expected_bytes = numel * info[2]
+    if size != expected_bytes:
+        raise ValueError(
+            f"CUDA IPC size {size} != expected {expected_bytes} for shape={list(ref.shape)} "
+            f"dtype={info[1]}"
+        )
     tdtype = getattr(torch, info[1])
     storage = torch.UntypedStorage._new_shared_cuda(
-        loc.device,
-        loc.mem_handle,
-        loc.offset + loc.size,
+        dev_idx,
+        bytes(loc.mem_handle),
+        offset + size,
         0,
         b"",
         0,
-        loc.event_handle or b"",
+        bytes(loc.event_handle) if loc.event_handle else b"",
         bool(loc.event_handle),
     )
-    t = torch.empty(0, dtype=torch.uint8, device=f"cuda:{loc.device}")
-    t.set_(storage, loc.offset, (loc.size,))
+    t = torch.empty(0, dtype=torch.uint8, device=f"cuda:{dev_idx}")
+    t.set_(storage, offset, (size,))
     return t.view(tdtype).reshape(tuple(ref.shape)).clone()
 
 
@@ -717,10 +812,15 @@ def verify_and_unpack_handoff(
     signed: Any,
     keys: dict[str, bytes] | None = None,
     *,
-    require_signature: bool = False,
+    require_signature: bool | None = None,
 ) -> Any:
-    """Verify MAC (if required or present) before parsing KvHandoff."""
-    if require_signature or signed.mac:
+    """Verify MAC (if keys configured, required, or present) before parsing KvHandoff."""
+    must_verify = bool(keys) if require_signature is None else bool(require_signature)
+    if signed.key_id and not signed.mac:
+        raise ValueError(f"SignedHandoff carries key_id={signed.key_id!r} with empty mac")
+    if must_verify or signed.mac:
+        if not signed.mac:
+            raise ValueError("SignedHandoff missing required HMAC signature")
         if not keys or signed.key_id not in keys:
             raise ValueError(f"Unknown or missing HMAC key_id={signed.key_id!r}")
         kid_bytes = signed.key_id.encode("utf-8")

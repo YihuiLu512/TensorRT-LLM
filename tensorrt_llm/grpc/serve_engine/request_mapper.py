@@ -13,7 +13,7 @@ import dataclasses
 import json
 import logging
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
@@ -414,7 +414,11 @@ def _try_make_conversation_params(sc_pb: Any) -> Any | None:
         return MappedConversationParams(conversation_id=cid)
 
 
-def _try_make_kv_retention(ret_pb: Any) -> Any:
+def _try_make_kv_retention(
+    ret_pb: Any,
+    *,
+    allowed_kv_offload_dir: str | None = None,
+) -> Any:
     ranges_list = [
         {
             "token_start": int(r.token_start),
@@ -430,6 +434,21 @@ def _try_make_kv_retention(ret_pb: Any) -> Any:
     )
     transfer_mode = int(ret_pb.transfer_mode)
     directory = ret_pb.directory if ret_pb.HasField("directory") else None
+    if transfer_mode in (
+        pb.request_pb2.KV_TRANSFER_MODE_GDS,
+        pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+    ):
+        if not allowed_kv_offload_dir:
+            raise ValueError(
+                f"kv.retention.transfer_mode={transfer_mode} is not allowed unless "
+                "allowed_kv_offload_dir is configured"
+            )
+    if directory:
+        from .capabilities import _validate_kv_offload_directory
+
+        dir_err = _validate_kv_offload_directory(directory, allowed_kv_offload_dir)
+        if dir_err is not None:
+            raise ValueError(dir_err)
     try:
         from datetime import timedelta
 
@@ -522,10 +541,17 @@ def _decode_tensor_payload(
     *,
     blob_store: BlobStore | None,
     session_id: int,
+    allow_shm: bool | None = None,
+    allow_cuda_ipc: bool | None = None,
 ) -> Any:
     """Resolve TensorRef into torch.Tensor / numpy.ndarray / raw (dtype, shape, bytes) tuple."""
     if blob_store is not None:
-        dt, shape, raw = blob_store.resolve_tensor_ref_bytes(ref, session_id=session_id)
+        dt, shape, raw = blob_store.resolve_tensor_ref_bytes(
+            ref,
+            session_id=session_id,
+            allow_shm=allow_shm,
+            allow_cuda_ipc=allow_cuda_ipc,
+        )
     else:
         loc = ref.WhichOneof("location")
         dt = int(ref.dtype)
@@ -533,8 +559,12 @@ def _decode_tensor_payload(
         if loc == "inline_bytes":
             raw = bytes(ref.inline_bytes)
         elif loc == "shm":
+            if allow_shm is False:
+                raise PermissionError("TensorRef.shm is not enabled/negotiated")
             raw = wire_codec.read_shm_bytes(ref.shm, unlink=False)
         elif loc == "cuda_ipc":
+            if not allow_cuda_ipc:
+                raise PermissionError("TensorRef.cuda_ipc is not enabled/negotiated")
             return wire_codec.open_cuda_ipc_ref(ref)
         else:
             raise ValueError(f"cannot resolve TensorRef location {loc!r} without BlobStore")
@@ -560,6 +590,8 @@ def _map_multimodal(
     *,
     blob_store: BlobStore | None,
     session_id: int,
+    allow_shm: bool | None = None,
+    allow_cuda_ipc: bool | None = None,
 ) -> MappedMultimodalInput | None:
     if mm_pb.mode == pb.request_pb2.MULTIMODAL_MODE_NONE:
         return None
@@ -612,7 +644,11 @@ def _map_multimodal(
         vkind = mi.WhichOneof("value")
         if vkind == "tensor":
             model_inputs[mi.path] = _decode_tensor_payload(
-                mi.tensor, blob_store=blob_store, session_id=session_id
+                mi.tensor,
+                blob_store=blob_store,
+                session_id=session_id,
+                allow_shm=allow_shm,
+                allow_cuda_ipc=allow_cuda_ipc,
             )
         elif vkind == "i64_list":
             model_inputs[mi.path] = [int(x) for x in mi.i64_list.values]
@@ -622,7 +658,11 @@ def _map_multimodal(
     embeddings: dict[int, Any] = {}
     for emb in mm_pb.embeddings:
         embeddings[int(emb.item_index)] = _decode_tensor_payload(
-            emb.tensor, blob_store=blob_store, session_id=session_id
+            emb.tensor,
+            blob_store=blob_store,
+            session_id=session_id,
+            allow_shm=allow_shm,
+            allow_cuda_ipc=allow_cuda_ipc,
         )
 
     item_metadata: dict[str, Any] | None = None
@@ -734,10 +774,17 @@ def _map_disagg_params(
             if mm_ho.positions:
                 kw["multimodal_positions"] = [int(x) for x in mm_ho.positions]
                 kw["multimodal_lengths"] = [int(x) for x in mm_ho.lengths]
-        if handoff.schedule_style != EC.SCHEDULE_STYLE_UNSPECIFIED:
-            kw["schedule_style"] = (
-                1 if handoff.schedule_style == EC.SCHEDULE_STYLE_GENERATION_FIRST else 0
-            )
+            if mm_ho.HasField("mrope_position_ids"):
+                kw["mrope_position_ids"] = _decode_inline_tensor(mm_ho.mrope_position_ids)
+            if mm_ho.HasField("mrope_position_deltas"):
+                kw["mrope_position_deltas"] = _decode_inline_tensor(mm_ho.mrope_position_deltas)
+        eff_style = (
+            handoff.schedule_style
+            if handoff.schedule_style != EC.SCHEDULE_STYLE_UNSPECIFIED
+            else dp.schedule_style
+        )
+        if eff_style != EC.SCHEDULE_STYLE_UNSPECIFIED:
+            kw["schedule_style"] = 1 if eff_style == EC.SCHEDULE_STYLE_GENERATION_FIRST else 0
         if dp.HasField("prefill_usage"):
             kw["ctx_usage"] = {
                 "prompt_tokens": int(dp.prefill_usage.prompt_tokens),
@@ -749,7 +796,8 @@ def _map_disagg_params(
     try:
         from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
-        native_kw = dict(kw)
+        valid_native = {f.name for f in dataclasses.fields(DisaggregatedParams)}
+        native_kw = {k: v for k, v in kw.items() if k in valid_native}
         if "schedule_style" in native_kw and native_kw["schedule_style"] is not None:
             native_kw["schedule_style"] = DisaggScheduleStyle(native_kw["schedule_style"])
         # Convert first_gen_log_probs dicts to native Logprob when available.
@@ -775,11 +823,17 @@ class RequestMapper:
         blob_store: BlobStore | None = None,
         lora_registry: Any | None = None,
         logits_processor_registry: Mapping[str, Callable[..., Any]] | None = None,
+        negotiated_deliveries: Sequence[int] | None = None,
+        allowed_kv_offload_dir: str | None = None,
     ) -> None:
         self._capabilities = capabilities
         self._blob_store = blob_store
         self._lora_registry = lora_registry
         self._logits_processor_registry = dict(logits_processor_registry or {})
+        self._negotiated_deliveries = (
+            {int(d) for d in negotiated_deliveries} if negotiated_deliveries is not None else None
+        )
+        self._allowed_kv_offload_dir = allowed_kv_offload_dir
 
     def map(self, req: Any, *, session_id: int = 0) -> MappedRequest:
         caps = self._capabilities
@@ -1007,7 +1061,10 @@ class RequestMapper:
             if req.kv.HasField("cache_salt"):
                 cache_salt = req.kv.cache_salt
             if req.kv.HasField("retention"):
-                kv_retention = _try_make_kv_retention(req.kv.retention)
+                kv_retention = _try_make_kv_retention(
+                    req.kv.retention,
+                    allowed_kv_offload_dir=self._allowed_kv_offload_dir,
+                )
             if req.kv.HasField("hints"):
                 kv_hints = _decode_kv_hints(req.kv.hints)
 
@@ -1023,8 +1080,25 @@ class RequestMapper:
                 trace_headers = th
 
         # Multimodal (REQ-10..REQ-17).
+        if self._negotiated_deliveries is not None:
+            eff_deliveries = self._negotiated_deliveries
+        elif caps.HasField("tensor"):
+            eff_deliveries = {int(d) for d in caps.tensor.deliveries}
+        else:
+            eff_deliveries = {
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            }
+        allow_shm = pb.common_pb2.TENSOR_DELIVERY_SHM in eff_deliveries
+        allow_cuda_ipc = pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC in eff_deliveries
         mm_input = (
-            _map_multimodal(req.mm, blob_store=self._blob_store, session_id=session_id)
+            _map_multimodal(
+                req.mm,
+                blob_store=self._blob_store,
+                session_id=session_id,
+                allow_shm=allow_shm,
+                allow_cuda_ipc=allow_cuda_ipc,
+            )
             if req.HasField("mm")
             else None
         )
@@ -1093,6 +1167,8 @@ def map_request(
     lora_registry: Any | None = None,
     session_id: int = 0,
     logits_processor_registry: Mapping[str, Callable[..., Any]] | None = None,
+    negotiated_deliveries: Sequence[int] | None = None,
+    allowed_kv_offload_dir: str | None = None,
 ) -> MappedRequest:
     """Functional shortcut for :class:`RequestMapper`."""
     return RequestMapper(
@@ -1100,6 +1176,8 @@ def map_request(
         blob_store=blob_store,
         lora_registry=lora_registry,
         logits_processor_registry=logits_processor_registry,
+        negotiated_deliveries=negotiated_deliveries,
+        allowed_kv_offload_dir=allowed_kv_offload_dir,
     ).map(req, session_id=session_id)
 
 

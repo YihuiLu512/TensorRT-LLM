@@ -563,3 +563,53 @@ def test_grpc_health_v1_four_service_names_mapping() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_kv_events_all_blocks_cleared_and_independent_push_pull_cursors() -> None:
+    """Regressions for K17 and K19."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = ServeEngineServer("127.0.0.1", 0, llm, "m-kv", health_check_interval_s=0)
+        await server.start()
+        try:
+            # K19: Binding to the same occupied port with SO_REUSEPORT=0 raises RuntimeError immediately
+            with pytest.raises(RuntimeError, match="Failed to bind"):
+                ServeEngineServer(
+                    "127.0.0.1",
+                    server.port,
+                    llm,
+                    "m-dup",
+                    health_check_interval_s=0,
+                    server_options=[("grpc.so_reuseport", 0)],
+                )
+
+            # K17: all_blocks_cleared maps to KV_EVENT_KIND_ALL_CLEARED
+            await server.control_servicer.publish_kv_events(
+                [
+                    {"event_id": 1, "data": {"type": "all_blocks_cleared"}},
+                    {"event_id": 2, "data": {"type": "removed", "block_hashes": [10]}},
+                ]
+            )
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+                # Pull via GetKvEvents first; ring must NOT be emptied for SubscribeKvEvents!
+                pulled = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+                assert [e.event_id for e in pulled.events] == [1, 2]
+                assert pulled.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_ALL_CLEARED
+                # Second pull sees only new events (cursor advanced)
+                pulled2 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+                assert len(pulled2.events) == 0
+
+                # Push subscriber starting from event_id=0 still observes both events!
+                sub_call = ctl.SubscribeKvEvents(
+                    pb.control_pb2.SubscribeKvEventsRequest(from_event_id=0)
+                )
+                first_batch = await asyncio.wait_for(sub_call.read(), timeout=2.0)
+                assert [e.event_id for e in first_batch.events] == [1, 2]
+                assert first_batch.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_ALL_CLEARED
+                sub_call.cancel()
+        finally:
+            await server.stop()
+
+    run_async(_run())

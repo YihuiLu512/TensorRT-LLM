@@ -105,6 +105,9 @@ class ServeEngineServer:
         diag_info: dict[str, Any] | None = None,
         health_check_interval_s: float = _HEALTH_CHECK_INTERVAL_SECONDS,
         server_options: Sequence[tuple[str, Any]] | None = None,
+        server_role: Any | None = None,
+        subagent_affinity_auth_key: str | None = None,
+        allowed_kv_offload_dir: str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -114,6 +117,9 @@ class ServeEngineServer:
         self._started_at_unix_ms = int(time.time() * 1000)
         self._stopping = False
         self._health_task: asyncio.Task[Any] | None = None
+        self._server_role = server_role
+        self._subagent_affinity_auth_key = subagent_affinity_auth_key
+        self._allowed_kv_offload_dir = allowed_kv_offload_dir
 
         self._instance_id = (
             instance_id
@@ -127,6 +133,8 @@ class ServeEngineServer:
             host_quota_bytes=host_blob_quota_bytes,
             blob_ttl_ms=blob_ttl_ms,
             chunk_bytes=blob_chunk_bytes,
+            enable_shm=enable_shm,
+            enable_cuda_ipc=enable_cuda_ipc,
         )
 
         # Optional LoRA registry (enabled when lora_config is configured on llm.args)
@@ -157,6 +165,7 @@ class ServeEngineServer:
             enable_shm=enable_shm,
             enable_cuda_ipc=enable_cuda_ipc,
             admin_capabilities=admin_capabilities,
+            server_role=server_role,
         ).build()
 
         # Servicers
@@ -169,6 +178,8 @@ class ServeEngineServer:
             limits_overrides=limits_overrides,
             logits_processor_registry=logits_processor_registry,
             on_engine_dead=self._on_engine_dead_cb,
+            subagent_affinity_auth_key=subagent_affinity_auth_key,
+            allowed_kv_offload_dir=allowed_kv_offload_dir,
         )
         self._control = ControlServiceServicer(
             llm,
@@ -197,6 +208,11 @@ class ServeEngineServer:
                 bind_addr,
             )
         bound_port = self._server.add_insecure_port(bind_addr)
+        if bound_port == 0:
+            raise RuntimeError(
+                f"Failed to bind ServeEngineServer on {bind_addr} "
+                "(port may already be in use or address is invalid)"
+            )
         if self.port == 0:
             self.port = bound_port
 
@@ -316,6 +332,9 @@ def launch_serve_engine_server(
     *,
     instance_id: str | None = None,
     limits_overrides: Mapping[str, int] | None = None,
+    server_role: Any | None = None,
+    subagent_affinity_auth_key: str | None = None,
+    allowed_kv_offload_dir: str | None = None,
 ) -> None:
     """Blocking entry point for ``trtllm-serve ... --grpc --grpc-protocol serve_engine``.
 
@@ -359,6 +378,9 @@ def launch_serve_engine_server(
                 model=model,
                 instance_id=instance_id,
                 limits_overrides=limits_overrides,
+                server_role=server_role,
+                subagent_affinity_auth_key=subagent_affinity_auth_key,
+                allowed_kv_offload_dir=allowed_kv_offload_dir,
             )
             if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
                 gc.disable()

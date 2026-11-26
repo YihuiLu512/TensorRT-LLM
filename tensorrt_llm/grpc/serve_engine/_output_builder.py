@@ -259,7 +259,11 @@ def build_prompt_logprobs_chunks(
             raw_bytes = chunk.SerializeToString()
             if pb.common_pb2.TENSOR_DELIVERY_SHM in preferred_deliveries:
                 loc = wire_codec.write_shm_bytes(raw_bytes)
-                blob_store.register_shm(session_id, loc, handle=handle)
+                try:
+                    blob_store.register_shm(session_id, loc, handle=handle)
+                except BaseException:
+                    wire_codec.unlink_shm(loc)
+                    raise
                 chunk = pb.output_pb2.PromptLogprobs(
                     start=start_offset + pos,
                     count=hi - pos,
@@ -602,7 +606,11 @@ def encode_output_tensor(
             ref = pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
         elif pb.common_pb2.TENSOR_DELIVERY_SHM in preferred_deliveries:
             loc = wire_codec.write_shm_bytes(raw)
-            blob_store.register_shm(session_id, loc, handle=handle)
+            try:
+                blob_store.register_shm(session_id, loc, handle=handle)
+            except BaseException:
+                wire_codec.unlink_shm(loc)
+                raise
             ref = pb.common_pb2.TensorRef(dtype=dt, shape=shape, shm=loc)
         else:
             loc = blob_store.put_blob(session_id, raw, handle=handle)
@@ -657,14 +665,24 @@ def append_streaming_tensor_slice(
     First emission attaches ``OutputTensor.ref`` (BlobLocation); subsequent emissions omit
     ``ref`` and carry only ``token_range`` (20_proto-spec §2.5 / D-18).
     """
+    n_tok = max(1, token_end - token_begin)
     if isinstance(tensor_slice, dict) and "raw_bytes" in tensor_slice:
         dt = int(tensor_slice["dtype"])
         shape = [int(d) for d in tensor_slice["shape"]]
         raw = bytes(tensor_slice["raw_bytes"])
+        if shape and shape[0] > n_tok and token_end <= shape[0]:
+            bpt = len(raw) // shape[0]
+            raw = raw[token_begin * bpt : token_end * bpt]
+            shape = [n_tok, *shape[1:]]
     else:
+        # Native CompletionOutput exposes cumulative generation_logits / additional_generation_outputs
+        # rather than per-step diffs; slice [token_begin:token_end] along axis 0 when cumulative.
+        t_shape = getattr(tensor_slice, "shape", None)
+        if t_shape is not None and len(t_shape) >= 1 and int(t_shape[0]) > n_tok:
+            if token_end <= int(t_shape[0]):
+                tensor_slice = tensor_slice[token_begin:token_end]
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor_slice)
 
-    n_tok = max(1, token_end - token_begin)
     bytes_per_token = len(raw) // n_tok if n_tok > 0 else len(raw)
     trailing = tuple(shape[1:]) if len(shape) > 1 else ()
     seg_key = (handle, seq, kind, name or "")

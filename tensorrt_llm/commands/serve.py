@@ -1879,10 +1879,10 @@ def serve(
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
-            if effective_num_serve_frontends != 1 and grpc_protocol not in (
-                    "openengine", "serve_engine"):
+            if effective_num_serve_frontends != 1 and grpc_protocol != "openengine":
                 raise click.UsageError(
-                    "Multiple gRPC frontends require --grpc-protocol openengine or serve_engine."
+                    "Multiple gRPC server frontends require --grpc-protocol openengine "
+                    "(for serve_engine, pass --num_serve_frontends on the --engine-endpoint frontend)."
                 )
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
@@ -1942,7 +1942,9 @@ def serve(
                         host,
                         port,
                         llm_args,
-                        served_model_name=served_model_name)
+                        served_model_name=served_model_name,
+                        server_role=server_role,
+                        subagent_affinity_auth_key=internal_disagg_auth_key)
             else:
                 try:
                     from tensorrt_llm.grpc.openengine.server import \

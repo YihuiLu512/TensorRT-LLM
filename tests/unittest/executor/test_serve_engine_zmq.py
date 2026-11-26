@@ -1709,6 +1709,305 @@ def test_materialize_embedding_bias_and_session_notices_and_streaming_append_mer
     assert client.get_wire_stats()["pickle_fallbacks"] == 0
 
 
+def test_selfreview_zmq_security_and_correctness_regressions(monkeypatch) -> None:
+    """Regressions for K2, K7, K12, K13, K16, K21, K26, K32."""
+    import hashlib
+    import hmac
+    import pickle
+    import sys
+
+    if "zmq" not in sys.modules:
+        fake_zmq = types.ModuleType("zmq")
+        fake_zmq.Again = type("Again", (Exception,), {})
+        fake_zmq.ZMQError = type("ZMQError", (Exception,), {})
+        fake_zmq.POLLIN = 1
+        fake_zmq.PUSH = 1
+        fake_zmq.PULL = 2
+        fake_zmq.PAIR = 3
+        fake_zmq.ROUTER = 4
+        fake_zmq.DEALER = 5
+        fake_zmq.SNDMORE = 2
+        fake_zmq.NOBLOCK = 1
+        fake_zmq.RCVTIMEO = 27
+        fake_zmq.SNDTIMEO = 28
+        fake_zmq.LINGER = 17
+        fake_zmq.Context = object
+        monkeypatch.setitem(sys.modules, "zmq", fake_zmq)
+        fake_zmq_asyncio = types.ModuleType("zmq.asyncio")
+        fake_zmq_asyncio.Context = object
+        monkeypatch.setitem(sys.modules, "zmq.asyncio", fake_zmq_asyncio)
+
+    if "tensorrt_llm._utils" not in sys.modules:
+        from contextlib import nullcontext
+
+        fake_utils = types.ModuleType("tensorrt_llm._utils")
+        fake_utils.nvtx_mark = lambda *_a, **_kw: None
+        fake_utils.nvtx_range_debug = lambda *_a, **_kw: nullcontext()
+        monkeypatch.setitem(sys.modules, "tensorrt_llm._utils", fake_utils)
+
+    if "tensorrt_llm.llmapi.utils" not in sys.modules:
+        if "tensorrt_llm.llmapi" not in sys.modules:
+            monkeypatch.setitem(
+                sys.modules, "tensorrt_llm.llmapi", types.ModuleType("tensorrt_llm.llmapi")
+            )
+        fake_llmapi_utils = types.ModuleType("tensorrt_llm.llmapi.utils")
+        fake_llmapi_utils.ManagedThread = object
+        fake_llmapi_utils.enable_llm_debug = lambda: False
+        fake_llmapi_utils.logger_debug = lambda *_a, **_kw: None
+        fake_llmapi_utils.print_colored = lambda *_a, **_kw: None
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.utils", fake_llmapi_utils)
+
+    if "tensorrt_llm.executor.result" not in sys.modules:
+        fake_res_mod = types.ModuleType("tensorrt_llm.executor.result")
+
+        @dataclasses.dataclass
+        class _FakeErrorResponse:
+            client_id: int
+            error_msg: str
+            request_id: int
+
+        @dataclasses.dataclass
+        class _FakeLogProbsResult:
+            prompt: Any = None
+            generation: Any = None
+
+        class _FakeResponseWrapper:
+            def __init__(self, response: Any, **kwargs: Any) -> None:
+                self._response = response
+                self.kwargs = kwargs
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._response, name)
+
+        fake_res_mod.ErrorResponse = _FakeErrorResponse
+        fake_res_mod.LogProbsResult = _FakeLogProbsResult
+        fake_res_mod.ResponseWrapper = _FakeResponseWrapper
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.result", fake_res_mod)
+
+    if "tensorrt_llm.executor.request" not in sys.modules:
+        fake_req_mod = types.ModuleType("tensorrt_llm.executor.request")
+
+        @dataclasses.dataclass
+        class _FakeStartProfileRequest:
+            output_dir: str = ""
+            start_step: int = 0
+            num_steps: int = 0
+            activities: list[str] | None = None
+            ack_addr: str = ""
+
+        @dataclasses.dataclass
+        class _FakeStopProfileRequest:
+            ack_addr: str = ""
+
+        _FakeStartProfileRequest.__name__ = "StartProfileRequest"
+        _FakeStopProfileRequest.__name__ = "StopProfileRequest"
+        fake_req_mod.GenerationRequest = type("GenerationRequest", (), {})
+        fake_req_mod.CancellingRequest = type("CancellingRequest", (), {})
+        fake_req_mod.StartProfileRequest = _FakeStartProfileRequest
+        fake_req_mod.StopProfileRequest = _FakeStopProfileRequest
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.request", fake_req_mod)
+
+    if "tensorrt_llm.executor.base_worker" not in sys.modules:
+        fake_bw_mod = types.ModuleType("tensorrt_llm.executor.base_worker")
+        fake_bw_mod._maybe_wrap_response = lambda _worker, r, *_a, **_kw: r
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.base_worker", fake_bw_mod)
+
+    if "tensorrt_llm.executor.utils" not in sys.modules:
+        fake_ex_utils = types.ModuleType("tensorrt_llm.executor.utils")
+        fake_ex_utils.frontend_lane_index = (
+            lambda cid, n: min(max(0, int(cid) >> FRONTEND_ID_SHIFT), n - 1) if n > 0 else 0
+        )
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.utils", fake_ex_utils)
+
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+    from tensorrt_llm.executor.serve_engine_zmq.bridge import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+        worker_decode_raw_frame,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.executor.serve_engine_zmq.session_zmq import _merge_frame_rows
+
+    # K13 & K32: ZeroMqQueue._parse_data verifies HMAC BEFORE returning raw 0x53 frame,
+    # ignores 0x53 when serve_engine_wire_enabled=False, and blocks pickle when strict=True.
+    def _make_dummy_q(*, enabled: bool, strict: bool, hmac_key: bytes | None) -> Any:
+        q = ZeroMqQueue.__new__(ZeroMqQueue)
+        q.socket = None
+        q.context = None
+        q.use_hmac_encryption = hmac_key is not None
+        q.hmac_key = hmac_key
+        q._serve_engine_wire_enabled = enabled
+        q._serve_engine_wire_strict = strict
+        return q
+
+    key = b"k" * 32
+    payload = bytes([FRAME_MAGIC, int(ChannelTag.CLIENT_MESSAGE)]) + b"\x00" * 16
+    good_sig = hmac.new(key, payload, hashlib.sha256).digest()
+    forged_sig = b"\x00" * 32
+
+    # Non-opt-in queue with HMAC MUST reject forged 0x53 frame
+    q_plain = _make_dummy_q(enabled=False, strict=False, hmac_key=key)
+    with pytest.raises(RuntimeError, match="HMAC"):
+        q_plain._parse_data(payload + forged_sig)
+
+    # Opt-in queue with HMAC MUST reject forged 0x53 frame and accept valid 0x53 frame
+    q_opt = _make_dummy_q(enabled=True, strict=True, hmac_key=key)
+    with pytest.raises(RuntimeError, match="HMAC"):
+        q_opt._parse_data(payload + forged_sig)
+    assert q_opt._parse_data(payload + good_sig) == ("__serve_engine_raw__", payload + good_sig)
+
+    # K32: strict queue MUST reject pickled payload BEFORE pickle.loads!
+    pickled_body = pickle.dumps({"evil": True})
+    pickled_sig = hmac.new(key, pickled_body, hashlib.sha256).digest()
+    with pytest.raises(StrictProtoWireError):
+        q_opt._parse_data(pickled_body + pickled_sig)
+
+    # K12 & K26: LocalBlobStore removes session_id=0 wildcard, randomizes blob_id, rejects negative bounds
+    lbs = LocalBlobStore()
+    loc_a = lbs.put_blob(b"alpha-data", session_id=10)
+    loc_b = lbs.put_blob(b"beta-data", session_id=20)
+    assert loc_a.blob_id != 1 or loc_b.blob_id != 2
+    with pytest.raises(PermissionError):
+        lbs.get_blob(loc_a.blob_id, session_id=0)
+    with pytest.raises(PermissionError):
+        lbs.get_blob(loc_a.blob_id, session_id=20)
+    with pytest.raises(ValueError):
+        lbs.get_blob(loc_a.blob_id, session_id=10, offset=-1)
+    with pytest.raises(ValueError):
+        lbs.get_blob(loc_a.blob_id, session_id=10, length=-1)
+    assert lbs.release(session_id=0, blob_ids=[loc_a.blob_id]) == 0
+    assert lbs.get_blob(loc_a.blob_id, session_id=10)[0] == b"alpha-data"
+
+    # K16: _merge_frame_rows preserves beam prefix when both rows have replace_from
+    r_prev = wc.FrameRow(
+        handle=1,
+        seq=0,
+        tokens=[10, 11, 12],
+        replace_from=1,
+        lp_sampled=[-0.1, -0.2, -0.3],
+    )
+    r_next = wc.FrameRow(
+        handle=1,
+        seq=0,
+        tokens=[20, 21],
+        replace_from=3,
+        lp_sampled=[-0.4, -0.5],
+    )
+    merged = _merge_frame_rows([r_prev], [r_next])
+    assert len(merged) == 1
+    assert merged[0].replace_from == 1
+    assert merged[0].tokens == [10, 11, 20, 21]
+    assert merged[0].lp_sampled == pytest.approx([-0.1, -0.2, -0.4, -0.5])
+
+    # K16: When prev has NO_REPLACE_FROM and next has replace_from, do not corrupt offset/drop replace_from
+    r_delta = wc.FrameRow(handle=2, seq=0, tokens=[5], replace_from=wc.NO_REPLACE_FROM)
+    r_rep = wc.FrameRow(handle=2, seq=0, tokens=[6, 7], replace_from=2)
+    merged2 = _merge_frame_rows([r_delta], [r_rep])
+    assert len(merged2) == 2
+    assert merged2[1].replace_from == 2
+
+    # K2: Non-beam n > 1 responses stay separate in proxy_decode_raw_frame and is_final only on request_done
+    n2_frame = encode_step_responses(
+        [
+            ZmqStepResponse(
+                client_id=50,
+                request_id=50,
+                result=ZmqStepResult(
+                    sequence_index=0,
+                    output_token_ids=[[100]],
+                    is_final=True,
+                    is_request_done=False,
+                    finish_reasons=[ZmqFinishReason.END_ID],
+                    row_flags=wc.ROW_FLAG_SEQ_FINAL,
+                ),
+            ),
+            ZmqStepResponse(
+                client_id=50,
+                request_id=50,
+                result=ZmqStepResult(
+                    sequence_index=1,
+                    output_token_ids=[[200]],
+                    is_final=False,
+                    is_request_done=False,
+                    finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+                    row_flags=0,
+                ),
+            ),
+        ],
+        frame_seq=1,
+    )
+    raw_n2 = pack_raw_frame(
+        ChannelTag.SERVER_MESSAGE, 0, n2_frame.SerializeToString(), hmac_key=key
+    )
+    non_beam_results = {
+        50: types.SimpleNamespace(sampling_params=_MockSamplingParams(use_beam_search=False))
+    }
+    decoded_n2 = proxy_decode_raw_frame(raw_n2, hmac_key=key, results_map=non_beam_results)
+    assert len(decoded_n2) == 2
+    assert [r.result.sequence_index for r in decoded_n2] == [0, 1]
+    assert decoded_n2[0].result.is_final is False
+    assert decoded_n2[1].result.is_final is False
+
+    # K7: StartProfileRequest / StopProfileRequest round-trip in strict mode
+    monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ", "strict")
+
+    class _CapQueue:
+        def __init__(self) -> None:
+            self.hmac_key = key
+            self.sent: list[bytes] = []
+
+        def setup_lazily(self) -> None:
+            pass
+
+        def _send_data(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    from tensorrt_llm.executor.request import StartProfileRequest, StopProfileRequest
+
+    start_req = StartProfileRequest(
+        output_dir="/tmp/prof",
+        start_step=1,
+        num_steps=3,
+        activities=["cpu"],
+        ack_addr=("inproc://ack-start", b"\xab" * 16),
+    )
+    stop_req = StopProfileRequest(ack_addr=("inproc://ack-stop", None))
+
+    cap_q = _CapQueue()
+    assert proxy_send_request(cap_q, start_req) is True
+    assert proxy_send_request(cap_q, stop_req) is True
+    assert len(cap_q.sent) == 2
+    dec_start = worker_decode_raw_frame(cap_q.sent[0], hmac_key=key)
+    dec_stop = worker_decode_raw_frame(cap_q.sent[1], hmac_key=key)
+    assert len(dec_start) == 1 and type(dec_start[0]).__name__ == "StartProfileRequest"
+    assert dec_start[0].ack_addr == ("inproc://ack-start", b"\xab" * 16)
+    assert len(dec_stop) == 1 and type(dec_stop[0]).__name__ == "StopProfileRequest"
+    assert dec_stop[0].ack_addr == ("inproc://ack-stop", None)
+
+    # K21: Multi-frontend worker_publish_responses clamps out-of-range frontend_id without IndexError
+    lane0 = _CapQueue()
+    lane1 = _CapQueue()
+    fake_worker = types.SimpleNamespace(
+        result_queue=None,
+        frontend_result_queues=[lane0, lane1],
+        _has_background_error=lambda: False,
+        _pop_result=lambda _cid: None,
+    )
+    out_of_range_cid = (99 << FRONTEND_ID_SHIFT) | 7
+    published = worker_publish_responses(
+        fake_worker,
+        [
+            ZmqStepResponse(
+                client_id=out_of_range_cid,
+                request_id=7,
+                result=ZmqStepResult(output_token_ids=[[42]], is_final=True, is_request_done=True),
+            )
+        ],
+    )
+    assert published is True
+    assert len(lane0.sent) + len(lane1.sent) == 1
+
+
 def test_encode_step_responses_deserializes_lazy_llm_result() -> None:
     """Regression for Z5: LlmResult._result bytes must be deserialized before reading finish_reasons."""
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import types
 
 import grpc
 import pytest
@@ -193,6 +194,126 @@ def test_blob_release_by_handle_and_shm_cleanup() -> None:
                     ):
                         pass
                 assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_security_shm_traversal_cuda_ipc_gating_blob_isolation_and_bounds(tmp_path) -> None:
+    """Regressions for K11, K12, K26, K34, K4, and handoff fail-closed."""
+    # K11: SHM path traversal / symlink / invalid characters rejected
+    for bad_name in ("", "../etc/passwd", "/../etc/passwd", "a/b", "a\\b", ".", "..", "foo\x00bar"):
+        with pytest.raises(ValueError):
+            wire_codec._shm_path_for_name(bad_name)
+    # Valid flat segment name succeeds
+    ok_loc = wire_codec.write_shm_bytes(b"hello-shm")
+    try:
+        assert wire_codec.read_shm_bytes(ok_loc, unlink=False) == b"hello-shm"
+        # Negative offset / size or out-of-bounds rejected
+        bad_off = types.SimpleNamespace(name=ok_loc.name, offset=-1, size=4)
+        with pytest.raises(ValueError):
+            wire_codec.read_shm_bytes(bad_off)
+        bad_oob = pb.common_pb2.ShmLocation(name=ok_loc.name, offset=4, size=100)
+        with pytest.raises(ValueError):
+            wire_codec.read_shm_bytes(bad_oob)
+    finally:
+        wire_codec.unlink_shm(ok_loc)
+
+    # K34: CUDA IPC handle length / negative bounds validation (even without GPU)
+    bad_ipc = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[2, 2],
+        device=0,
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(mem_handle=b"short", offset=0, size=16),
+    )
+    with pytest.raises((ValueError, RuntimeError, ImportError)):
+        wire_codec.open_cuda_ipc_ref(bad_ipc)
+
+    # Handoff fail-closed when keys supplied or key_id set with empty mac
+    kv = pb.disagg_pb2.KvHandoff(disagg_request_id=77)
+    unsigned_with_key_id = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=kv.SerializeToString(), key_id="k1", mac=b""
+    )
+    with pytest.raises(ValueError):
+        wire_codec.verify_and_unpack_handoff(unsigned_with_key_id)
+    unsigned = pb.disagg_pb2.SignedHandoff(handoff_bytes=kv.SerializeToString())
+    with pytest.raises(ValueError):
+        wire_codec.verify_and_unpack_handoff(unsigned, keys={"k1": b"secret"})
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        # Server with enable_shm=False, enable_cuda_ipc=False
+        server = ServeEngineServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-sec",
+            enable_shm=False,
+            enable_cuda_ipc=False,
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            from tensorrt_llm.grpc.serve_engine.blob_store import BlobNotFoundError
+
+            # K12: blob_id is randomized (not sequential 1, 2, 3) and session_id=0 cannot bypass
+            loc1 = server.blob_store.put_blob(10, b"secret-10")
+            loc2 = server.blob_store.put_blob(20, b"secret-20")
+            assert loc1.blob_id != 1 or loc2.blob_id != 2
+            with pytest.raises(BlobNotFoundError):
+                server.blob_store.get_bytes(loc1.blob_id, session_id=0)
+            with pytest.raises(BlobNotFoundError):
+                server.blob_store.get_bytes(loc1.blob_id, session_id=20)
+            assert server.blob_store.release_blob_ids(0, [loc1.blob_id]) == 0
+            assert server.blob_store.get_bytes(loc1.blob_id, session_id=10) == b"secret-10"
+
+            # K26: Negative offset / length rejected
+            with pytest.raises(ValueError):
+                server.blob_store.read_range(loc1.blob_id, session_id=10, offset=-1, length=2)
+            with pytest.raises(ValueError):
+                server.blob_store.read_range(loc1.blob_id, session_id=10, offset=0, length=-5)
+            with pytest.raises(ValueError):
+                server.blob_store.write_at_blob(10, loc1.blob_id, -1, b"x")
+
+            # K11 & K34: resolve_tensor_ref_bytes enforces enable_shm / enable_cuda_ipc
+            shm_loc = wire_codec.write_shm_bytes(b"abcd")
+            try:
+                ref_shm = pb.common_pb2.TensorRef(
+                    dtype=pb.common_pb2.DTYPE_U8, shape=[4], shm=shm_loc
+                )
+                with pytest.raises(PermissionError):
+                    server.blob_store.resolve_tensor_ref_bytes(ref_shm, session_id=10)
+            finally:
+                wire_codec.unlink_shm(shm_loc)
+            with pytest.raises(PermissionError):
+                server.blob_store.resolve_tensor_ref_bytes(bad_ipc, session_id=10)
+
+            # K12: gRPC BlobService rejects session_id == 0 with INVALID_ARGUMENT
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = pb.control_pb2_grpc.BlobServiceStub(ch)
+                with pytest.raises(grpc.aio.AioRpcError) as exc_rel:
+                    await stub.ReleaseBlobs(
+                        pb.control_pb2.ReleaseBlobsRequest(session_id=0, blob_ids=[loc1.blob_id])
+                    )
+                assert exc_rel.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch:
+                    async for _ in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(session_id=0, blob_id=loc1.blob_id)
+                    ):
+                        pass
+                assert exc_fetch.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+                async def _bad_up():
+                    yield pb.control_pb2.UploadBlobRequest(
+                        header=pb.control_pb2.UploadBlobHeader(session_id=0, total_size=3)
+                    )
+                    yield pb.control_pb2.UploadBlobRequest(chunk=b"abc")
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_up:
+                    await stub.UploadBlob(_bad_up())
+                assert exc_up.value.code() == grpc.StatusCode.INVALID_ARGUMENT
         finally:
             await server.stop()
 

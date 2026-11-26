@@ -1435,3 +1435,163 @@ def test_disagg_generation_first_and_n_gt_1_rejection_over_stream() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_lora_ondemand_overflow_and_o1_ordering_and_subagent_auth() -> None:
+    """Regressions for K1, K9 (O1 LoraSetChanged + streaming_segments), K18, K24."""
+    import hashlib
+    import hmac
+    import json
+
+    async def _run() -> None:
+        llm = FakeLLM(lora_max=1, disagg_backend="nixl", enable_attention_dp=True)
+        llm.args.attention_dp_config = types.SimpleNamespace(
+            kv_cache_routing_conversation_affinity=True
+        )
+        auth_key = "test-shared-secret"
+        server = ServeEngineServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-lora-auth",
+            health_check_interval_s=0,
+            subagent_affinity_auth_key=auth_key,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = pb.session_pb2_grpc.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                # K24 + K9: First LoRA loads (max_loras=1); second overflows and is rejected
+                # per-request without killing the bidirectional stream. Also verify SubmitAck
+                # is emitted BEFORE LoraSetChanged (O1).
+                req1 = make_basic_request(
+                    handle=1,
+                    lora=pb.request_pb2.LoraRef(adapter_id=101, name="l1", path="/tmp/l1"),
+                )
+                req2 = make_basic_request(
+                    handle=2,
+                    lora=pb.request_pb2.LoraRef(adapter_id=102, name="l2", path="/tmp/l2"),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req1, req2])
+                    )
+                )
+
+                seen_kinds: list[str] = []
+                rejected_handles: list[tuple[int, int]] = []
+                done = False
+                while not done:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    kind = msg.WhichOneof("payload")
+                    seen_kinds.append(kind)
+                    if kind == "submit_ack":
+                        for r in msg.submit_ack.rejected:
+                            rejected_handles.append((r.handle, r.error.code))
+                    elif kind == "frame":
+                        for a in msg.frame.acks:
+                            for r in a.rejected:
+                                rejected_handles.append((r.handle, r.error.code))
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                done = True
+
+                assert (2, pb.common_pb2.ERROR_CODE_OVERLOADED) in rejected_handles
+                # Stream survived; if standalone lora_set_changed appeared, it must not precede ack/frame
+                if "lora_set_changed" in seen_kinds:
+                    first_ack_or_frame = min(
+                        i for i, k in enumerate(seen_kinds) if k in ("submit_ack", "frame")
+                    )
+                    assert seen_kinds.index("lora_set_changed") > first_ack_or_frame
+
+                # K1: subagent_affinity_id without valid HMAC metadata is rejected
+                req_no_auth = make_basic_request(
+                    handle=3,
+                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    disagg=pb.request_pb2.DisaggParams(
+                        request_id=501,
+                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                    ),
+                    sched=pb.request_pb2.SchedulingParams(
+                        conversation_id="child-1",
+                        subagent_affinity_id="parent-1",
+                    ),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req_no_auth])
+                    )
+                )
+                msg_rej = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert msg_rej.WhichOneof("payload") == "submit_ack"
+                assert len(msg_rej.submit_ack.rejected) == 1
+                assert (
+                    msg_rej.submit_ack.rejected[0].error.code
+                    == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                )
+                await call.done_writing()
+
+                # Signed subagent_affinity_id succeeds on a stream carrying matching HMAC metadata
+                payload = {
+                    "purpose": "x-trtllm-subagent-affinity-id",
+                    "model": "m-lora-auth",
+                    "request_id": "req-signed-1",
+                    "conversation_id": "child-1",
+                    "subagent_affinity_id": "parent-1",
+                    "request_type": "context_only",
+                }
+                sig = (
+                    "sha256="
+                    + hmac.new(
+                        auth_key.encode("utf-8"),
+                        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()
+                )
+                call2 = stub.Stream(metadata=(("x-trtllm-subagent-affinity-auth", sig),))
+                await call2.write(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="auth-client",
+                        )
+                    )
+                )
+                acc2 = await call2.read()
+                assert acc2.WhichOneof("payload") == "accepted"
+                req_ok_auth = make_basic_request(
+                    handle=4,
+                    request_id="req-signed-1",
+                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    disagg=pb.request_pb2.DisaggParams(
+                        request_id=502,
+                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                    ),
+                    sched=pb.request_pb2.SchedulingParams(
+                        conversation_id="child-1",
+                        subagent_affinity_id="parent-1",
+                    ),
+                )
+                await call2.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req_ok_auth])
+                    )
+                )
+                accepted_ok = False
+                while not accepted_ok:
+                    m = await asyncio.wait_for(call2.read(), timeout=3.0)
+                    k = m.WhichOneof("payload")
+                    if k == "submit_ack":
+                        assert len(m.submit_ack.rejected) == 0
+                        accepted_ok = True
+                    elif k == "frame":
+                        if m.frame.acks:
+                            assert len(m.frame.acks[0].rejected) == 0
+                        accepted_ok = True
+                await call2.done_writing()
+        finally:
+            await server.stop()
+
+    run_async(_run())

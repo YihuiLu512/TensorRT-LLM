@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import secrets
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -73,14 +74,17 @@ class BlobStore:
         host_quota_bytes: int = DEFAULT_HOST_BLOB_QUOTA_BYTES,
         blob_ttl_ms: int = DEFAULT_BLOB_TTL_MS,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        enable_shm: bool = True,
+        enable_cuda_ipc: bool = False,
     ) -> None:
         self.session_quota_bytes = int(session_quota_bytes)
         self.host_quota_bytes = int(host_quota_bytes)
         self.blob_ttl_ms = int(blob_ttl_ms)
         self.chunk_bytes = max(1, int(chunk_bytes))
+        self.enable_shm = bool(enable_shm)
+        self.enable_cuda_ipc = bool(enable_cuda_ipc)
 
         self._lock = threading.RLock()
-        self._next_blob_id = 1
         self._records: dict[int, BlobRecord] = {}
         self._session_bytes: dict[int, int] = {}
         self._host_bytes: int = 0
@@ -145,9 +149,10 @@ class BlobStore:
                 self._session_bytes[session_id] = nxt
 
     def _alloc_id_locked(self) -> int:
-        bid = self._next_blob_id
-        self._next_blob_id += 1
-        return bid
+        while True:
+            bid = secrets.randbits(63) | 1
+            if bid not in self._records:
+                return bid
 
     def _index_locked(self, rec: BlobRecord) -> None:
         self._records[rec.blob_id] = rec
@@ -247,7 +252,7 @@ class BlobStore:
         """Append bytes to an existing append-only blob and return new total size."""
         with self._lock:
             rec = self._records.get(blob_id)
-            if rec is None or (rec.session_id != 0 and rec.session_id != session_id):
+            if rec is None or rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             self._charge_locked(rec.session_id, len(chunk))
             rec.data.extend(chunk)
@@ -256,9 +261,12 @@ class BlobStore:
 
     def write_at_blob(self, session_id: int, blob_id: int, offset: int, chunk: bytes) -> int:
         """Write/overwrite bytes at ``offset`` in an append-only blob (for beam replace_from)."""
+        offset = int(offset)
+        if offset < 0:
+            raise ValueError(f"write_at_blob offset must be >= 0, got {offset}")
         with self._lock:
             rec = self._records.get(blob_id)
-            if rec is None or (rec.session_id != 0 and rec.session_id != session_id):
+            if rec is None or rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             end = offset + len(chunk)
             cur_len = len(rec.data)
@@ -324,7 +332,7 @@ class BlobStore:
             rec = self._records.get(blob_id)
             if rec is None:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found")
-            if session_id is not None and rec.session_id != 0 and rec.session_id != session_id:
+            if session_id is not None and rec.session_id != session_id:
                 raise BlobNotFoundError(
                     f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
                 )
@@ -344,12 +352,18 @@ class BlobStore:
 
         Returns ``(slice_bytes, sha256_digest_of_slice)``.
         """
+        offset = int(offset)
+        length = int(length)
+        if offset < 0 or length < 0:
+            raise ValueError(
+                f"read_range offset/length must be >= 0, got offset={offset}, length={length}"
+            )
         with self._lock:
             self._evict_expired_locked()
             rec = self._records.get(blob_id)
             if rec is None:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found")
-            if rec.session_id != 0 and rec.session_id != session_id:
+            if rec.session_id != session_id:
                 raise BlobNotFoundError(
                     f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
                 )
@@ -373,7 +387,7 @@ class BlobStore:
                 rec = self._records.get(bid)
                 if rec is None:
                     continue
-                if session_id != 0 and rec.session_id != 0 and rec.session_id != session_id:
+                if rec.session_id != session_id:
                     continue
                 if self._drop_record_locked(bid):
                     released += 1
@@ -481,13 +495,19 @@ class BlobStore:
         ref: Any,
         *,
         session_id: int,
+        allow_shm: bool | None = None,
+        allow_cuda_ipc: bool | None = None,
     ) -> tuple[int, list[int], bytes]:
         """Resolve a ``common_pb2.TensorRef`` to ``(dtype, shape, raw_bytes)``."""
         loc = ref.WhichOneof("location")
         shape = [int(d) for d in ref.shape]
+        eff_shm = self.enable_shm if allow_shm is None else bool(allow_shm)
+        eff_ipc = self.enable_cuda_ipc if allow_cuda_ipc is None else bool(allow_cuda_ipc)
         if loc == "inline_bytes":
             return int(ref.dtype), shape, bytes(ref.inline_bytes)
         if loc == "shm":
+            if not eff_shm:
+                raise PermissionError("TensorRef.shm is not enabled/negotiated for this session")
             raw = wire_codec.read_shm_bytes(ref.shm, unlink=False)
             return int(ref.dtype), shape, raw
         if loc == "blob":
@@ -498,6 +518,10 @@ class BlobStore:
                     raise ValueError(f"blob_id={ref.blob.blob_id} digest mismatch")
             return int(ref.dtype), shape, raw
         if loc == "cuda_ipc":
+            if not eff_ipc:
+                raise PermissionError(
+                    "TensorRef.cuda_ipc is not enabled/negotiated for this session"
+                )
             t = wire_codec.open_cuda_ipc_ref(ref)
             return wire_codec.tensor_to_raw_bytes(t)
         raise ValueError("TensorRef has no location set")
@@ -518,10 +542,17 @@ class BlobServiceServicer(pb.control_pb2_grpc.BlobServiceServicer):
         request: Any,
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[Any]:
+        session_id = int(request.session_id)
+        if session_id == 0:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "FetchBlob requires a non-zero session_id",
+            )
+            return
         try:
             data, digest = self._store.read_range(
                 int(request.blob_id),
-                session_id=int(request.session_id),
+                session_id=session_id,
                 offset=int(request.offset),
                 length=int(request.length),
             )
@@ -578,6 +609,12 @@ class BlobServiceServicer(pb.control_pb2_grpc.BlobServiceServicer):
                     return pb.control_pb2.UploadBlobResponse()
                 header = msg.header
                 session_id = int(header.session_id)
+                if session_id == 0:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "UploadBlob requires a non-zero session_id",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
                 expected_total = int(header.total_size)
                 expected_digest = bytes(header.digest)
                 if expected_digest and len(expected_digest) != 32:
@@ -656,6 +693,12 @@ class BlobServiceServicer(pb.control_pb2_grpc.BlobServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> Any:
         session_id = int(request.session_id)
+        if session_id == 0:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "ReleaseBlobs requires a non-zero session_id",
+            )
+            return pb.control_pb2.ReleaseBlobsResponse()
         released = 0
         if request.blob_ids:
             released += self._store.release_blob_ids(session_id, list(request.blob_ids))

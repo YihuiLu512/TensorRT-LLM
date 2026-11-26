@@ -55,7 +55,9 @@ class ZeroMqQueue:
                  is_server: bool,
                  is_async: bool = False,
                  name: Optional[str] = None,
-                 use_hmac_encryption: bool = True):
+                 use_hmac_encryption: bool = True,
+                 serve_engine_wire_enabled: bool = False,
+                 serve_engine_wire_strict: bool = False):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -89,6 +91,9 @@ class ZeroMqQueue:
 
         self.hmac_key = address[1] if address is not None else None
         self.use_hmac_encryption = use_hmac_encryption
+        self._serve_engine_wire_enabled = bool(serve_engine_wire_enabled)
+        self._serve_engine_wire_strict = bool(serve_engine_wire_strict)
+        self._send_lock = threading.Lock()
 
         self._setup_lock = threading.Lock()
 
@@ -440,10 +445,24 @@ class ZeroMqQueue:
 
     def _parse_data(self, data: bytes) -> Any:
         """Parse data and optionally verify HMAC signature."""
-        if len(data) >= 38 and data[0] == 0x53 and data[1] in (1, 2, 3, 4, 5):
-            # Serve-engine raw binary HMAC proto frame (magic=0x53); return raw bytes
-            # wrapped in a lightweight marker without invoking pickle.loads.
+        is_se_raw = (len(data) >= 38 and data[0] == 0x53
+                     and data[1] in (1, 2, 3, 4, 5))
+        if self._serve_engine_wire_enabled and is_se_raw:
+            # Verify HMAC-SHA256 on raw serve_engine frames BEFORE returning them.
+            if self.use_hmac_encryption:
+                if not self.hmac_key or not self._verify_hmac(
+                        data[:-32], data[-32:]):
+                    raise RuntimeError("HMAC verification failed")
             return ("__serve_engine_raw__", data)
+        if self._serve_engine_wire_strict:
+            # Strict zero-pickle mode on serve_engine queues: never enter pickle.loads.
+            from tensorrt_llm.executor.serve_engine_zmq.transport import \
+                StrictProtoWireError
+
+            raise StrictProtoWireError(
+                f"Strict serve_engine ZMQ mode rejected non-0x53 frame "
+                f"(len={len(data)}, first_byte={data[0] if data else None!r}) "
+                "before pickle.loads")
         if self.use_hmac_encryption:
             # Split data and HMAC
             message_data = data[:-32]
@@ -462,13 +481,14 @@ class ZeroMqQueue:
                    flags: int = 0,
                    routing_id: Optional[bytes] = None):
         """Send data using appropriate API based on socket type."""
-        if self.socket_type == zmq.ROUTER:
-            identity = routing_id if routing_id is not None else self._last_identity
-            if identity is None:
-                raise ValueError("ROUTER socket requires identity")
-            self.socket.send_multipart([identity, data], flags=flags)
-        else:
-            self.socket.send(data, flags=flags)
+        with self._send_lock:
+            if self.socket_type == zmq.ROUTER:
+                identity = routing_id if routing_id is not None else self._last_identity
+                if identity is None:
+                    raise ValueError("ROUTER socket requires identity")
+                self.socket.send_multipart([identity, data], flags=flags)
+            else:
+                self.socket.send(data, flags=flags)
 
     async def _send_data_async(self,
                                data: bytes,

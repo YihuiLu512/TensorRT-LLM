@@ -32,6 +32,7 @@ import enum
 import hashlib
 import json
 import math
+import secrets
 import struct
 import sys
 import threading
@@ -132,7 +133,7 @@ class BlobRecord:
 
 
 class LocalBlobStore:
-    """In-memory BlobStore + SHM tracker shared by codec, control_zmq, and session_zmq."""
+    """In-memory BlobStore + SHM/CUDA_IPC tracker shared by codec, control_zmq, and session_zmq."""
 
     def __init__(
         self,
@@ -141,7 +142,6 @@ class LocalBlobStore:
         host_quota_bytes: int = 4 << 30,
     ) -> None:
         self._lock = threading.Lock()
-        self._next_id = 1
         self._blobs: dict[int, BlobRecord] = {}
         self._by_session_handle: dict[tuple[int, int], set[int]] = {}
         self._session_bytes: dict[int, int] = {}
@@ -149,6 +149,35 @@ class LocalBlobStore:
         self._session_quota_bytes = session_quota_bytes
         self._host_quota_bytes = host_quota_bytes
         self._shm_by_handle: dict[tuple[int, int], list[Any]] = {}
+        self._cuda_keepalive_by_handle: dict[tuple[int, int], list[Any]] = {}
+        self._cuda_keepalive_ring: list[Any] = []
+        self._cuda_keepalive_max_ring = 256
+
+    def _alloc_blob_id_locked(self) -> int:
+        while True:
+            bid = secrets.randbits(63) | 1
+            if bid not in self._blobs:
+                return bid
+
+    def track_cuda_ipc(
+        self,
+        session_id: int,
+        keepalive_tensor: Any,
+        *,
+        handle: Optional[int] = None,
+    ) -> None:
+        """Pin a CUDA tensor for CUDA IPC until the handle/session is released."""
+        with self._lock:
+            if handle is not None:
+                self._cuda_keepalive_by_handle.setdefault(
+                    (int(session_id), int(handle)), []
+                ).append(keepalive_tensor)
+            else:
+                self._cuda_keepalive_ring.append(keepalive_tensor)
+                if len(self._cuda_keepalive_ring) > self._cuda_keepalive_max_ring:
+                    del self._cuda_keepalive_ring[
+                        : len(self._cuda_keepalive_ring) - self._cuda_keepalive_max_ring
+                    ]
 
     def put_blob(
         self,
@@ -171,8 +200,7 @@ class LocalBlobStore:
                 if cur_sess + size > self._session_quota_bytes:
                     raise MemoryError(f"Session {session_id} blob quota exceeded")
                 self._session_bytes[session_id] = cur_sess + size
-            blob_id = self._next_id
-            self._next_id += 1
+            blob_id = self._alloc_blob_id_locked()
             self._blobs[blob_id] = BlobRecord(
                 blob_id=blob_id,
                 session_id=session_id,
@@ -198,7 +226,7 @@ class LocalBlobStore:
             rec = self._blobs.get(blob_id)
             if rec is None:
                 raise KeyError(f"Unknown blob_id={blob_id}")
-            if rec.session_id != 0 and session_id != 0 and rec.session_id != session_id:
+            if rec.session_id != session_id:
                 raise PermissionError(
                     f"Session {session_id} cannot append to blob {blob_id} owned by {rec.session_id}"
                 )
@@ -225,11 +253,17 @@ class LocalBlobStore:
         length: int = 0,
     ) -> tuple[bytes, bytes]:
         """Return (slice_bytes, full_blob_sha256)."""
+        offset = int(offset)
+        length = int(length)
+        if offset < 0 or length < 0:
+            raise ValueError(
+                f"Blob offset/length must be >= 0, got offset={offset}, length={length}"
+            )
         with self._lock:
             rec = self._blobs.get(blob_id)
             if rec is None:
                 raise KeyError(f"Blob not found: blob_id={blob_id}")
-            if rec.session_id != 0 and session_id != 0 and rec.session_id != session_id:
+            if rec.session_id != session_id:
                 raise PermissionError(
                     f"Session {session_id} cannot read blob {blob_id} owned by {rec.session_id}"
                 )
@@ -258,11 +292,12 @@ class LocalBlobStore:
                 key = (session_id, int(h))
                 ids_to_drop.update(self._by_session_handle.pop(key, set()))
                 shm_to_unlink.extend(self._shm_by_handle.pop(key, ()))
+                self._cuda_keepalive_by_handle.pop(key, None)
             for bid in ids_to_drop:
                 rec = self._blobs.get(bid)
                 if rec is None:
                     continue
-                if rec.session_id != 0 and session_id != 0 and rec.session_id != session_id:
+                if rec.session_id != session_id:
                     continue
                 self._blobs.pop(bid)
                 size = len(rec.data)
@@ -283,7 +318,10 @@ class LocalBlobStore:
     def release_session(self, session_id: int) -> int:
         with self._lock:
             ids = [bid for bid, rec in self._blobs.items() if rec.session_id == session_id]
-            handles = [h for (sid, h) in self._shm_by_handle.keys() if sid == session_id]
+            handles = list(
+                {h for (sid, h) in self._shm_by_handle.keys() if sid == session_id}
+                | {h for (sid, h) in self._cuda_keepalive_by_handle.keys() if sid == session_id}
+            )
         return self.release(session_id=session_id, blob_ids=ids, handles=handles)
 
     @property
@@ -358,11 +396,18 @@ def encode_tensor_ref(
     if isinstance(tensor, pb.common_pb2.TensorRef):
         return tensor
 
-    # Try CUDA_IPC first if explicitly preferred and tensor is on CUDA
-    if delivery_pref and delivery_pref[0] == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
+    # Try CUDA_IPC first if explicitly preferred, tensor is on CUDA, and we have a blob_store
+    # to pin the keepalive tensor (preventing immediate dangling IPC handles).
+    if (
+        delivery_pref
+        and delivery_pref[0] == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC
+        and blob_store is not None
+    ):
         ipc_res = wc.make_cuda_ipc_ref(tensor)
         if ipc_res is not None:
-            return ipc_res[0]
+            ref_ipc, keepalive_t = ipc_res
+            blob_store.track_cuda_ipc(session_id, keepalive_t, handle=handle)
+            return ref_ipc
 
     dt, shape, raw, device = _tensor_to_raw(tensor)
 
@@ -379,10 +424,12 @@ def encode_tensor_ref(
         elif pref == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH and blob_store is not None:
             chosen = pref
             break
-        elif pref == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
+        elif pref == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC and blob_store is not None:
             ipc_res = wc.make_cuda_ipc_ref(tensor)
             if ipc_res is not None:
-                return ipc_res[0]
+                ref_ipc, keepalive_t = ipc_res
+                blob_store.track_cuda_ipc(session_id, keepalive_t, handle=handle)
+                return ref_ipc
 
     if chosen is None:
         if blob_store is not None:

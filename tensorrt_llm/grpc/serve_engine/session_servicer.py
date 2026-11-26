@@ -21,12 +21,16 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
+import hmac
+import json
 import logging
 import math
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
+from urllib.parse import urlparse
 
 import grpc
 
@@ -119,14 +123,12 @@ def _negotiate_deliveries(client_want: Any, cap_tensor: Any) -> tuple[int, ...]:
         ]
     )
     host_set = set(host_allowed)
-    client_pref = (
-        list(client_want.tensor_delivery)
-        if client_want is not None and client_want.tensor_delivery
-        else [
-            pb.common_pb2.TENSOR_DELIVERY_INLINE,
-            pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
-        ]
-    )
+    if client_want is not None and client_want.tensor_delivery:
+        client_pref = list(client_want.tensor_delivery)
+    else:
+        # Empty SessionPreferences.tensor_delivery means "use host defaults"
+        # (never enables CUDA_IPC unless explicitly enabled on host & requested).
+        client_pref = [d for d in host_allowed if d != pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC]
     negotiated = [d for d in client_pref if d in host_set]
     if not negotiated:
         negotiated = [pb.common_pb2.TENSOR_DELIVERY_INLINE]
@@ -180,7 +182,11 @@ async def _decode_media_items_for_llm(
         if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
             decoded = await _get_io(mod).async_load_bytes(bytes(src))
         elif src_kind == "url" and isinstance(src, str):
-            decoded = await _get_io(mod).async_load(src)
+            scheme = urlparse(src).scheme.lower()
+            if scheme in ("http", "https"):
+                decoded = await _get_io(mod).async_load(src)
+            else:
+                decoded = await _get_io(mod).async_load_allowed_local_file(src)
         else:
             decoded = src
         mod_list = mm_data.setdefault(mod, [])
@@ -251,6 +257,7 @@ class _SessionState:
         limits: Any,
         preferred_deliveries: tuple[int, ...],
         want_iteration_stats: bool,
+        metadata_headers: dict[str, str] | None = None,
     ) -> None:
         self.servicer = servicer
         self.session_id = session_id
@@ -260,6 +267,7 @@ class _SessionState:
         self.limits = limits
         self.preferred_deliveries = preferred_deliveries
         self.want_iteration_stats = want_iteration_stats
+        self.metadata_headers: dict[str, str] = dict(metadata_headers or {})
 
         self.batch_seq = 0
         self.emitted_frame_seq = 0
@@ -528,6 +536,8 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         limits_overrides: Mapping[str, int] | None = None,
         logits_processor_registry: Mapping[str, Callable[..., Any]] | None = None,
         on_engine_dead: Callable[[str], None] | None = None,
+        subagent_affinity_auth_key: str | None = None,
+        allowed_kv_offload_dir: str | None = None,
     ) -> None:
         self._llm = llm
         self._capabilities = capabilities
@@ -536,6 +546,8 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         self._limits_overrides = dict(limits_overrides or {})
         self._logits_processor_registry = dict(logits_processor_registry or {})
         self._on_engine_dead = on_engine_dead
+        self._subagent_affinity_auth_key = subagent_affinity_auth_key
+        self._allowed_kv_offload_dir = allowed_kv_offload_dir
 
         self._next_session_id = 1
         self._next_engine_req_id = 1
@@ -1016,6 +1028,26 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
             return fi
 
         try:
+            if req_state.engine_handle is None:
+                if (
+                    sess.closed
+                    or self._engine_dead
+                    or req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
+                ):
+                    raise asyncio.CancelledError()
+                req_state.engine_handle = await self._submit_to_engine_async(mapped)
+                if (
+                    sess.closed
+                    or self._engine_dead
+                    or req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
+                ):
+                    abort_fn = getattr(req_state.engine_handle, "abort", None)
+                    if callable(abort_fn):
+                        try:
+                            abort_fn()
+                        except Exception as exc:
+                            logger.warning("abort failed for handle=%s: %s", handle, exc)
+                    raise asyncio.CancelledError()
             async for result in req_state.engine_handle:
                 if sess.closed or self._engine_dead:
                     return
@@ -1371,14 +1403,19 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                     req_state.terminal_emitted = True
 
                 # Enqueue primary rows first, then any continuation PromptLogprobs chunks
-                # (if this was the terminal row, emit continuation chunks *before* REQUEST_DONE).
+                # (if this was the terminal row, emit continuation chunks *before* SEQ_FINAL / REQUEST_DONE).
                 if cont_plp_rows:
-                    if batch_rows and (batch_rows[-1].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
-                        # Move REQUEST_DONE after the prompt_logprobs continuations by placing
-                        # continuations right after the FIRST_ROW row; if single-row non-streaming,
-                        # split FIRST_ROW+PromptInfo before the final row so continuations precede DONE.
-                        if len(batch_rows) == 1 and (
+                    if batch_rows and (
+                        (batch_rows[-1].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
+                        or (batch_rows[0].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
+                    ):
+                        # Split FIRST_ROW + PromptInfo into a dedicated non-final row so all
+                        # continuation PromptLogprobs chunks precede any SEQ_FINAL / REQUEST_DONE row
+                        # regardless of len(batch_rows) (single or multi-sequence / beam).
+                        if (
                             batch_rows[0].row_flags & wire_codec.ROW_FLAG_FIRST_ROW
+                            and batch_rows[0].extra is not None
+                            and batch_rows[0].extra.HasField("prompt_info")
                         ):
                             orig = batch_rows[0]
                             first_extra = pb.output_pb2.RowExtra(prompt_info=orig.extra.prompt_info)
@@ -1398,13 +1435,11 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                             sess.enqueue_rows([first_row], iter_no)
                             for c_row in cont_plp_rows:
                                 sess.enqueue_rows([c_row], iter_no)
-                            sess.enqueue_rows([orig], iter_no)
+                            sess.enqueue_rows(batch_rows, iter_no)
                         else:
-                            sess.enqueue_rows(batch_rows[:1], iter_no)
                             for c_row in cont_plp_rows:
                                 sess.enqueue_rows([c_row], iter_no)
-                            if len(batch_rows) > 1:
-                                sess.enqueue_rows(batch_rows[1:], iter_no)
+                            sess.enqueue_rows(batch_rows, iter_no)
                     else:
                         sess.enqueue_rows(batch_rows, iter_no)
                         for c_row in cont_plp_rows:
@@ -1608,6 +1643,76 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                 del sess.inflight[handle]
             if req_state.disagg_request_id is not None:
                 self._active_disagg_ids.discard(req_state.disagg_request_id)
+            for seg_key in [k for k in sess.streaming_segments if k[0] == handle]:
+                sess.streaming_segments.pop(seg_key, None)
+
+    def _validate_subagent_affinity_auth(
+        self,
+        req: Any,
+        sess: _SessionState,
+    ) -> Any | None:
+        """Verify subagent_affinity_id HMAC when subagent_affinity_auth_key is configured."""
+        if not self._subagent_affinity_auth_key:
+            return None
+        if not (req.HasField("sched") and req.sched.HasField("subagent_affinity_id")):
+            return None
+        parent_id = req.sched.subagent_affinity_id
+        conv_id = req.sched.conversation_id if req.sched.HasField("conversation_id") else ""
+        if not parent_id.strip() or parent_id != parent_id.strip():
+            return pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                field="sched.subagent_affinity_id",
+                message="Subagent affinity parent ID must be non-empty and trimmed",
+            )
+        if not conv_id.strip():
+            return pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                field="sched.conversation_id",
+                message="Subagent affinity requires a stable child conversation_id",
+            )
+        if int(req.phase) != pb.common_pb2.PHASE_CONTEXT_ONLY:
+            return pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                field="sched.subagent_affinity_id",
+                message="Subagent affinity is supported on PHASE_CONTEXT_ONLY requests only",
+            )
+        sig = sess.metadata_headers.get("x-trtllm-subagent-affinity-auth")
+        if not sig:
+            return pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                field="sched.subagent_affinity_id",
+                message="Missing x-trtllm-subagent-affinity-auth metadata for signed subagent affinity",
+            )
+        model_name = sess.capabilities.model.name if sess.capabilities.HasField("model") else ""
+        payload = {
+            "purpose": "x-trtllm-subagent-affinity-id",
+            "model": model_name,
+            "request_id": req.request_id,
+            "conversation_id": conv_id,
+            "subagent_affinity_id": parent_id,
+            "request_type": "context_only",
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        expected = (
+            "sha256="
+            + hmac.new(
+                self._subagent_affinity_auth_key.encode("utf-8"), encoded, hashlib.sha256
+            ).hexdigest()
+        )
+        if not hmac.compare_digest(sig, expected):
+            return pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                field="sched.subagent_affinity_id",
+                message="Invalid internal subagent affinity authentication",
+            )
+        return None
 
     async def _handle_submit_batch(self, sess: _SessionState, batch: Any) -> None:
         if batch.consumed_frame_seq:
@@ -1617,6 +1722,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
 
         rejected: list[Any] = []
         accepted_pairs: list[tuple[Any, MappedRequest]] = []
+        pending_lora_added: list[Any] = []
         batch_handles: set[int] = set()
         batch_disagg_ids: set[int] = set()
 
@@ -1625,6 +1731,8 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
             blob_store=self._blob_store,
             lora_registry=self._lora_registry,
             logits_processor_registry=self._logits_processor_registry,
+            negotiated_deliveries=sess.preferred_deliveries,
+            allowed_kv_offload_dir=self._allowed_kv_offload_dir,
         )
 
         # Phase 1: Validate every request in the batch before launching any engine task (O1).
@@ -1717,7 +1825,11 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                 session_id=sess.session_id,
                 lora_registry=self._lora_registry,
                 active_disagg_ids=self._active_disagg_ids | batch_disagg_ids,
+                negotiated_deliveries=sess.preferred_deliveries,
+                allowed_kv_offload_dir=self._allowed_kv_offload_dir,
             )
+            if err is None:
+                err = self._validate_subagent_affinity_auth(req, sess)
             if err is not None:
                 rejected.append(pb.common_pb2.RejectedRequest(index=idx, handle=handle, error=err))
                 continue
@@ -1738,7 +1850,8 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                 )
                 continue
 
-            # If LoRA carries path and is new, register it & broadcast LoraSetChanged.
+            # If LoRA carries path and is new, register it; defer LoraSetChanged broadcast until
+            # AFTER SubmitAck is enqueued (O1 ordering).
             if (
                 req.HasField("lora")
                 and req.lora.HasField("path")
@@ -1752,7 +1865,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                         int(req.lora.format),
                     )
                     if added:
-                        self.broadcast_lora_set_changed(pb.common_pb2.LoraSetChanged(added=[info]))
+                        pending_lora_added.append(info)
                 except ValueError as exc:
                     rejected.append(
                         pb.common_pb2.RejectedRequest(
@@ -1760,6 +1873,34 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                             handle=handle,
                             error=pb.common_pb2.ErrorInfo(
                                 code=pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+                                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                                field="lora",
+                                message=str(exc),
+                            ),
+                        )
+                    )
+                    continue
+                except OverflowError as exc:
+                    rejected.append(
+                        pb.common_pb2.RejectedRequest(
+                            index=idx,
+                            handle=handle,
+                            error=pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                retry_scope=_submit_retry_scope_for_phase(phase),
+                                field="lora",
+                                message=str(exc),
+                            ),
+                        )
+                    )
+                    continue
+                except (FileNotFoundError, OSError) as exc:
+                    rejected.append(
+                        pb.common_pb2.RejectedRequest(
+                            index=idx,
+                            handle=handle,
+                            error=pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
                                 retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
                                 field="lora",
                                 message=str(exc),
@@ -1777,11 +1918,14 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                 batch_disagg_ids.add(int(mapped.disaggregated_params.disagg_request_id))
             accepted_pairs.append((req, mapped))
 
-        # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE submitting/running any accepted request.
+        # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
         ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
         sess.enqueue_ack(ack)
+        if pending_lora_added:
+            self.broadcast_lora_set_changed(pb.common_pb2.LoraSetChanged(added=pending_lora_added))
 
-        # Phase 3: Submit accepted requests to engine and start streaming tasks.
+        # Phase 3: Register inflight state and spawn per-request tasks (engine submission + media
+        # loading runs inside _run_request so _reader never blocks on slow remote media downloads).
         for _req, mapped in accepted_pairs:
             engine_req_id = self._alloc_engine_req_id()
             req_state = _InflightRequest(
@@ -1802,50 +1946,6 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                 self.disagg_counters.accepted_generation_only += 1
 
             sess.inflight[mapped.handle] = req_state
-            try:
-                req_state.engine_handle = await self._submit_to_engine_async(mapped)
-            except Exception as exc:
-                # Post-ack failure -> synthesize ERROR terminal row (never drops Ack invariant).
-                del sess.inflight[mapped.handle]
-                if req_state.disagg_request_id is not None:
-                    self._active_disagg_ids.discard(req_state.disagg_request_id)
-                req_state.terminal_emitted = True
-                extra = pb.output_pb2.RowExtra(
-                    final_info=pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=len(mapped.prompt_tokens),
-                            completion_tokens=0,
-                            cached_tokens=0,
-                        ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=0,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                    ),
-                    error=pb.common_pb2.ErrorInfo(
-                        code=pb.common_pb2.ERROR_CODE_INTERNAL,
-                        retry_scope=_submit_retry_scope_for_phase(mapped.phase),
-                        message=str(exc),
-                    ),
-                )
-                sess.enqueue_rows(
-                    [
-                        wire_codec.FrameRow(
-                            handle=mapped.handle,
-                            tokens=[],
-                            finish=pb.common_pb2.FINISH_REASON_ERROR,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                                | wire_codec.ROW_FLAG_HAS_EXTRA
-                            ),
-                            extra=extra,
-                        )
-                    ],
-                    self._next_iter(),
-                )
-                continue
-
             req_state.task = asyncio.create_task(self._run_request(sess, req_state))
 
     def _handle_cancel_batch(self, sess: _SessionState, cancel_batch: Any) -> None:
@@ -1921,6 +2021,16 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         )
         want_iter_stats = bool(want.want_iteration_stats) if want else False
 
+        meta_headers: dict[str, str] = {}
+        try:
+            inv_meta = context.invocation_metadata()
+            if inv_meta:
+                for k, v in inv_meta:
+                    if isinstance(v, str):
+                        meta_headers[str(k).lower()] = v
+        except Exception:
+            pass
+
         sess = _SessionState(
             self,
             session_id=session_id,
@@ -1930,6 +2040,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
             limits=limits,
             preferred_deliveries=deliveries,
             want_iteration_stats=want_iter_stats,
+            metadata_headers=meta_headers,
         )
         self._sessions[session_id] = sess
         if want_iter_stats and self._iter_stats_session_id is None:

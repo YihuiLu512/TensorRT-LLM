@@ -782,8 +782,14 @@ class ZmqControlServer:
         elif method_id == ControlMethodId.FETCH_BLOB:
             self._handle_fetch_blob(call_id, req_msg, identity)
         elif method_id == ControlMethodId.RELEASE_BLOBS:
+            sid = int(req_msg.session_id)
+            if sid == 0:
+                raise ControlRpcError(
+                    STATUS_INVALID_ARGUMENT,
+                    "ReleaseBlobs requires a non-zero session_id",
+                )
             count = self.blob_store.release(
-                session_id=int(req_msg.session_id),
+                session_id=sid,
                 blob_ids=list(req_msg.blob_ids),
                 handles=list(req_msg.handles),
             )
@@ -807,8 +813,14 @@ class ZmqControlServer:
         pkind = req_msg.WhichOneof("payload")
         if pkind == "header":
             hdr = req_msg.header
+            sid = int(hdr.session_id)
+            if sid == 0:
+                raise ControlRpcError(
+                    STATUS_INVALID_ARGUMENT,
+                    "UploadBlob requires a non-zero session_id",
+                )
             self._uploads[key] = {
-                "session_id": int(hdr.session_id),
+                "session_id": sid,
                 "total_size": int(hdr.total_size),
                 "digest": bytes(hdr.digest),
                 "buf": bytearray(),
@@ -857,9 +869,15 @@ class ZmqControlServer:
         raise ControlRpcError(STATUS_INVALID_ARGUMENT, "UploadBlobRequest missing payload oneof")
 
     def _handle_fetch_blob(self, call_id: int, req_msg: Any, identity: Optional[bytes]) -> None:
+        sid = int(req_msg.session_id)
+        if sid == 0:
+            raise ControlRpcError(
+                STATUS_INVALID_ARGUMENT,
+                "FetchBlob requires a non-zero session_id",
+            )
         data, full_digest = self.blob_store.get_blob(
             int(req_msg.blob_id),
-            session_id=int(req_msg.session_id),
+            session_id=sid,
             offset=int(req_msg.offset),
             length=int(req_msg.length),
         )

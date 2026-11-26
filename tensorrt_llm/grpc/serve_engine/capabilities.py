@@ -24,8 +24,10 @@ import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
 
 logger = logging.getLogger(__name__)
 
@@ -471,6 +473,7 @@ class CapabilitiesBuilder:
         enable_shm: bool = True,
         enable_cuda_ipc: bool = False,
         admin_capabilities: Mapping[str, bool] | None = None,
+        server_role: Any | None = None,
     ) -> None:
         self._llm = llm
         self._model_name = model_name
@@ -487,6 +490,7 @@ class CapabilitiesBuilder:
         self._enable_shm = enable_shm
         self._enable_cuda_ipc = enable_cuda_ipc
         self._admin_capabilities = dict(admin_capabilities) if admin_capabilities else {}
+        self._server_role = server_role
 
     def build(self) -> Any:
         llm = self._llm
@@ -1011,11 +1015,21 @@ class CapabilitiesBuilder:
             or callable(getattr(executor, "release_handoffs", None))
         )
         if disagg_enabled:
-            phases = [
-                pb.common_pb2.PHASE_AGGREGATED,
-                pb.common_pb2.PHASE_CONTEXT_ONLY,
-                pb.common_pb2.PHASE_GENERATION_ONLY,
-            ]
+            role_name = ""
+            if self._server_role is not None:
+                role_name = (
+                    str(getattr(self._server_role, "name", self._server_role)).strip().upper()
+                )
+            if role_name == "CONTEXT":
+                phases = [pb.common_pb2.PHASE_CONTEXT_ONLY]
+            elif role_name == "GENERATION":
+                phases = [pb.common_pb2.PHASE_GENERATION_ONLY]
+            else:
+                phases = [
+                    pb.common_pb2.PHASE_AGGREGATED,
+                    pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    pb.common_pb2.PHASE_GENERATION_ONLY,
+                ]
             schedule_styles = [
                 pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
                 pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
@@ -1486,6 +1500,122 @@ def _validate_typed_extension(
     return None, ext.ByteSize()
 
 
+def _validate_tensor_ref_location(
+    ref: Any,
+    *,
+    field: str,
+    allowed_deliveries: set[int],
+    blob_store: Any | None,
+    session_id: int,
+) -> Any | None:
+    """Validate a TensorRef's location against negotiated deliveries and SHM/CUDA_IPC bounds."""
+    EC = pb.common_pb2
+    loc_kind = ref.WhichOneof("location")
+    if loc_kind is None:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            f"{field} TensorRef has no location set",
+            field=field,
+        )
+    if loc_kind == "inline_bytes":
+        if allowed_deliveries and EC.TENSOR_DELIVERY_INLINE not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses inline_bytes delivery which is not negotiated",
+                field=field,
+            )
+        return None
+    if loc_kind == "shm":
+        if EC.TENSOR_DELIVERY_SHM not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses shm delivery which is not enabled/negotiated",
+                field=field,
+            )
+        try:
+            wire_codec._shm_path_for_name(ref.shm.name)
+            if int(ref.shm.offset) < 0 or int(ref.shm.size) < 0:
+                raise ValueError("negative shm offset or size")
+        except ValueError as exc:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} invalid SHM location: {exc}",
+                field=field,
+            )
+        return None
+    if loc_kind == "cuda_ipc":
+        if EC.TENSOR_DELIVERY_CUDA_IPC not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses cuda_ipc delivery which is not enabled/negotiated",
+                field=field,
+            )
+        loc = ref.cuda_ipc
+        if len(loc.mem_handle) != 64:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc.mem_handle must be 64 bytes, got {len(loc.mem_handle)}",
+                field=field,
+            )
+        if len(loc.event_handle) not in (0, 64):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc.event_handle must be 0 or 64 bytes, got {len(loc.event_handle)}",
+                field=field,
+            )
+        if int(loc.device) < 0 or int(loc.offset) < 0 or int(loc.size) < 0:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc has negative device/offset/size",
+                field=field,
+            )
+        return None
+    if loc_kind == "blob":
+        if allowed_deliveries and EC.TENSOR_DELIVERY_BLOB_FETCH not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses blob delivery which is not negotiated",
+                field=field,
+            )
+        if blob_store is not None:
+            try:
+                blob_store.get_bytes(int(ref.blob.blob_id), session_id=session_id)
+            except Exception as exc:
+                return _err(
+                    EC.ERROR_CODE_BLOB_UNAVAILABLE,
+                    f"{field} blob unavailable: {exc}",
+                    field=field,
+                )
+        return None
+    return _err(
+        EC.ERROR_CODE_INVALID_ARGUMENT,
+        f"{field} unknown TensorRef location {loc_kind!r}",
+        field=field,
+    )
+
+
+def _validate_kv_offload_directory(
+    directory: str,
+    allowed_dir: str | None,
+) -> str | None:
+    """Return error message if ``directory`` is not contained within ``allowed_dir``, else None."""
+    if not allowed_dir:
+        return (
+            "kv.retention.directory is not permitted unless server configures "
+            "allowed_kv_offload_dir"
+        )
+    if "\x00" in directory:
+        return "kv.retention.directory must not contain NUL bytes"
+    try:
+        base_real = os.path.realpath(allowed_dir)
+        target_real = os.path.realpath(directory)
+        if os.path.commonpath([base_real, target_real]) != base_real:
+            return "kv.retention.directory escapes allowed_kv_offload_dir"
+    except ValueError:
+        return "kv.retention.directory escapes allowed_kv_offload_dir"
+    return None
+
+
 def validate_request(
     req: Any,
     capabilities: Any,
@@ -1496,6 +1626,8 @@ def validate_request(
     session_id: int = 0,
     lora_registry: Any | None = None,
     active_disagg_ids: set[int] | None = None,
+    negotiated_deliveries: Sequence[int] | None = None,
+    allowed_kv_offload_dir: str | None = None,
 ) -> Any | None:
     """Validate a ``request_pb2.Request`` against CAP-01..CAP-21 and ``SessionLimits``.
 
@@ -2158,7 +2290,18 @@ def validate_request(
                         f"mm.media[{idx}] source {src_oneof!r} not in CAP-12 media_sources",
                         field="mm.media",
                     )
-                if src_oneof == "blob" and blob_store is not None:
+                if src_oneof == "url":
+                    raw_url = item.url
+                    parsed_u = urlparse(raw_url)
+                    scheme = parsed_u.scheme.lower()
+                    if scheme not in ("http", "https"):
+                        return _err(
+                            EC.ERROR_CODE_INVALID_ARGUMENT,
+                            f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r}); "
+                            "local media must be loaded by the frontend and sent as data or blob",
+                            field="mm.media",
+                        )
+                elif src_oneof == "blob" and blob_store is not None:
                     try:
                         blob_store.get_bytes(int(item.blob.blob_id), session_id=session_id)
                     except Exception as exc:
@@ -2168,6 +2311,15 @@ def validate_request(
                             field="mm.media",
                         )
         elif mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
+            if negotiated_deliveries is not None:
+                allowed_deliveries = {int(d) for d in negotiated_deliveries}
+            elif capabilities.HasField("tensor"):
+                allowed_deliveries = {int(d) for d in capabilities.tensor.deliveries}
+            else:
+                allowed_deliveries = {
+                    EC.TENSOR_DELIVERY_INLINE,
+                    EC.TENSOR_DELIVERY_BLOB_FETCH,
+                }
             if cap_mm.item_metadata and not mm.HasField("item_metadata"):
                 return _err(
                     EC.ERROR_CODE_INVALID_ARGUMENT,
@@ -2203,29 +2355,26 @@ def validate_request(
                             f"mm.model_inputs[{mi.path!r}] kind mismatch",
                             field="mm.model_inputs",
                         )
-                if (
-                    val_oneof == "tensor"
-                    and mi.tensor.WhichOneof("location") == "blob"
-                    and blob_store is not None
-                ):
-                    try:
-                        blob_store.get_bytes(int(mi.tensor.blob.blob_id), session_id=session_id)
-                    except Exception as exc:
-                        return _err(
-                            EC.ERROR_CODE_BLOB_UNAVAILABLE,
-                            f"mm.model_inputs[{mi.path!r}] blob unavailable: {exc}",
-                            field="mm.model_inputs",
-                        )
+                if val_oneof == "tensor":
+                    t_err = _validate_tensor_ref_location(
+                        mi.tensor,
+                        field=f"mm.model_inputs[{mi.path!r}]",
+                        allowed_deliveries=allowed_deliveries,
+                        blob_store=blob_store,
+                        session_id=session_id,
+                    )
+                    if t_err is not None:
+                        return t_err
             for emb in mm.embeddings:
-                if emb.tensor.WhichOneof("location") == "blob" and blob_store is not None:
-                    try:
-                        blob_store.get_bytes(int(emb.tensor.blob.blob_id), session_id=session_id)
-                    except Exception as exc:
-                        return _err(
-                            EC.ERROR_CODE_BLOB_UNAVAILABLE,
-                            f"mm.embeddings[{emb.item_index}] blob unavailable: {exc}",
-                            field="mm.embeddings",
-                        )
+                t_err = _validate_tensor_ref_location(
+                    emb.tensor,
+                    field=f"mm.embeddings[{emb.item_index}]",
+                    allowed_deliveries=allowed_deliveries,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                )
+                if t_err is not None:
+                    return t_err
 
     # 13. SchedulingParams (REQ-60..REQ-65, CAP-13).
     if req.HasField("sched"):
@@ -2346,6 +2495,34 @@ def validate_request(
                         EC.ERROR_CODE_INVALID_ARGUMENT,
                         f"kv.retention.ranges[{idx}] token_end < token_start",
                         field="kv.retention.ranges",
+                    )
+            tmode = int(ret.transfer_mode)
+            if tmode in (
+                pb.request_pb2.KV_TRANSFER_MODE_GDS,
+                pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+            ):
+                if not allowed_kv_offload_dir:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"kv.retention.transfer_mode={tmode} is disabled unless server configures "
+                        "allowed_kv_offload_dir",
+                        field="kv.retention.transfer_mode",
+                    )
+                if not ret.HasField("directory") or not ret.directory:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        "kv.retention.directory is required for disk/GDS transfer_mode",
+                        field="kv.retention.directory",
+                    )
+            if ret.HasField("directory") and ret.directory:
+                dir_err = _validate_kv_offload_directory(ret.directory, allowed_kv_offload_dir)
+                if dir_err is not None:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT
+                        if allowed_kv_offload_dir
+                        else EC.ERROR_CODE_UNSUPPORTED,
+                        dir_err,
+                        field="kv.retention.directory",
                     )
         if kv.HasField("hints"):
             if cap_kv is None or not cap_kv.hints.versions:
@@ -2469,6 +2646,22 @@ def validate_request(
                     EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
                     f"disagg.handoff size {dp.handoff.ByteSize()} exceeds max_handoff_bytes "
                     f"{cap_disagg.max_handoff_bytes}",
+                    field="disagg.handoff",
+                )
+            if (
+                cap_disagg.HasField("integrity")
+                and cap_disagg.integrity.scheme == pb.capabilities_pb2.INTEGRITY_SCHEME_NONE
+                and (dp.handoff.mac or dp.handoff.key_id)
+            ):
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "SignedHandoff carries mac/key_id while engine CAP-15 integrity.scheme=NONE",
+                    field="disagg.handoff",
+                )
+            if dp.handoff.key_id and not dp.handoff.mac:
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "SignedHandoff carries key_id with empty mac",
                     field="disagg.handoff",
                 )
             handoff = pb.disagg_pb2.KvHandoff()

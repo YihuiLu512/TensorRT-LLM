@@ -25,14 +25,18 @@ When enabled:
 from __future__ import annotations
 
 import atexit
+import datetime
 import json
+import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.contracts.serve_engine.v1 import wire_codec as wc
 
 from .codec import (
     DecodedRequest,
@@ -52,6 +56,11 @@ from .transport import (
     pack_raw_frame,
     unpack_raw_frame,
 )
+
+logger = logging.getLogger(__name__)
+
+_PROFILE_SUB_TAG_START = 1
+_PROFILE_SUB_TAG_STOP = 2
 
 STATS_PATH_ENV = "TLLM_SERVE_ENGINE_ZMQ_STATS_PATH"
 
@@ -113,16 +122,36 @@ def dump_wire_stats_if_configured() -> None:
         pass
 
 
-def send_raw_proto(queue_obj: Any, channel_tag: ChannelTag, sub_tag: int, msg: Any) -> int:
-    """Serialize `msg` into a binary HMAC frame and send via ZeroMqQueue/FusedIpcQueue without pickle."""
+def send_raw_proto(
+    queue_obj: Any,
+    channel_tag: ChannelTag,
+    sub_tag: int,
+    msg: Any,
+    *,
+    strict: bool | None = None,
+    request_sender: Any = None,
+) -> int:
+    """Serialize `msg` into a binary HMAC frame and send via ZeroMqQueue/FusedIpcQueue without pickle.
+
+    Returns encoded byte length, or 0 when ``strict`` is False and the queue lacks an ``hmac_key``
+    (allowing ``auto`` mode to fall back gracefully).
+    """
     zmq_q = getattr(queue_obj, "queue", queue_obj)
     zmq_q.setup_lazily()
     hmac_key = zmq_q.hmac_key
+    eff_strict = zmq_wire_strict() if strict is None else bool(strict)
     if not hmac_key:
-        raise StrictProtoWireError("ZeroMqQueue has no hmac_key for raw serve_engine proto frame")
+        if eff_strict:
+            raise StrictProtoWireError(
+                "ZeroMqQueue has no hmac_key for raw serve_engine proto frame"
+            )
+        return 0
     payload = msg.SerializeToString() if hasattr(msg, "SerializeToString") else bytes(msg)
     raw = pack_raw_frame(channel_tag, sub_tag, payload, hmac_key)
-    zmq_q._send_data(raw)
+    if request_sender is not None and hasattr(request_sender, "send_raw"):
+        request_sender.send_raw(raw)
+    else:
+        zmq_q._send_data(raw)
     if channel_tag in (ChannelTag.CONTROL_REQUEST, ChannelTag.CONTROL_RESPONSE):
         _bump_stat("control_frames_sent")
     else:
@@ -136,7 +165,10 @@ def send_shutdown_sentinel(queue_obj: Any, sub_tag: int = 0) -> None:
     zmq_q.setup_lazily()
     hmac_key = zmq_q.hmac_key
     if not hmac_key:
-        raise StrictProtoWireError("ZeroMqQueue has no hmac_key for shutdown sentinel")
+        if zmq_wire_strict():
+            raise StrictProtoWireError("ZeroMqQueue has no hmac_key for shutdown sentinel")
+        queue_obj.put_noblock(None, retry=4)
+        return
     raw = pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, sub_tag, b"", hmac_key)
     zmq_q._send_data(raw)
     _bump_stat("proto_frames_sent")
@@ -266,7 +298,10 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
         elif kind == "structural_tag":
             sp_kwargs["guided_decoding"] = GuidedDecodingParams(structural_tag=val)
         elif kind == "choice":
-            sp_kwargs["guided_decoding"] = GuidedDecodingParams(choice=list(val))
+            choices = list(g.get("choices") or ())
+            if choices:
+                pattern = "^(?:" + "|".join(re.escape(str(c)) for c in choices) + ")$"
+                sp_kwargs["guided_decoding"] = GuidedDecodingParams(regex=pattern)
 
     # Detokenize stays on frontend; worker only deals with token ids
     sp_kwargs.setdefault("detokenize", False)
@@ -288,23 +323,27 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     # ThinkingBudget
     if dreq.thinking_budget:
         try:
-            from tensorrt_llm.sampling_params import ThinkingBudgetLogitsProcessor
+            from tensorrt_llm.llmapi.thinking_budget import ThinkingBudgetLogitsProcessor
 
             tb = dreq.thinking_budget
+            sp.thinking_token_budget = int(tb["budget"])
             sp.logits_processor = ThinkingBudgetLogitsProcessor(
-                thinking_budget=tb["budget"],
-                start_thinking_token_ids=tb.get("start_tokens", []),
-                end_thinking_token_ids=tb.get("end_tokens", []),
+                thinking_token_budget=int(tb["budget"]),
+                reasoning_start_token_ids=list(tb.get("start_tokens", [])),
+                reasoning_end_token_ids=list(tb.get("end_tokens", [])),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to reconstruct ThinkingBudgetLogitsProcessor: %s", exc)
+            if zmq_wire_strict():
+                raise
 
     return sp
 
 
 def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) -> Any:
     """Rebuild a native GenerationRequest on rank0 from a protocol v1.1 DecodedRequest."""
-    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.conversation_params import ConversationParams
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
     from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
     from tensorrt_llm.scheduling_params import SchedulingParams
 
@@ -339,6 +378,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
             lora_name=dreq.lora.get("name") or f"lora-{dreq.lora.get('adapter_id', 0)}",
             lora_int_id=int(dreq.lora.get("adapter_id", 0)),
             lora_path=dreq.lora.get("path") or "",
+            lora_ckpt_source=dreq.lora.get("format") or "hf",
         )
 
     # DisaggregatedParams
@@ -362,9 +402,9 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
         }
         ss = dg.get("schedule_style") or ho.get("schedule_style")
         if ss in ("context_first", pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST):
-            dp_kwargs["schedule_style"] = "context_first"
+            dp_kwargs["schedule_style"] = DisaggScheduleStyle.CONTEXT_FIRST
         elif ss in ("generation_first", pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST):
-            dp_kwargs["schedule_style"] = "generation_first"
+            dp_kwargs["schedule_style"] = DisaggScheduleStyle.GENERATION_FIRST
         pu = dg.get("prefill_usage")
         if pu:
             if isinstance(pu, dict):
@@ -383,8 +423,9 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
         valid_dp = {f.name for f in _dc.fields(DisaggregatedParams)}
         disagg_params = DisaggregatedParams(**{k: v for k, v in dp_kwargs.items() if k in valid_dp})
 
-    # SchedulingParams
+    # SchedulingParams & ConversationParams
     sched_params = None
+    conv_params = None
     priority = None
     if dreq.sched:
         priority = dreq.sched.get("priority")
@@ -393,8 +434,17 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
             sc_kwargs["attention_dp_rank"] = dreq.sched["attention_dp_rank"]
         if dreq.sched.get("attention_dp_relax") is not None:
             sc_kwargs["attention_dp_relax"] = dreq.sched["attention_dp_relax"]
+        if dreq.sched.get("agent_hierarchy"):
+            sc_kwargs["agent_hierarchy"] = [
+                (str(t), int(nid)) for t, nid in dreq.sched["agent_hierarchy"]
+            ]
+        if dreq.sched.get("subagent_affinity_id") is not None:
+            sc_kwargs["subagent_affinity_id"] = str(dreq.sched["subagent_affinity_id"])
         if sc_kwargs:
             sched_params = SchedulingParams(**sc_kwargs)
+        conv_id = dreq.sched.get("conversation_id")
+        if conv_id is not None and str(conv_id).strip():
+            conv_params = ConversationParams(conversation_id=str(conv_id))
 
     # KvParams
     cache_salt = dreq.kv.get("cache_salt") if dreq.kv else None
@@ -402,31 +452,55 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
     kv_hints = None
     if dreq.kv and dreq.kv.get("retention"):
         try:
-            from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
+            from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, KvCacheTransferMode
 
+            mode_map = {
+                pb.request_pb2.KV_TRANSFER_MODE_DRAM: KvCacheTransferMode.DRAM,
+                pb.request_pb2.KV_TRANSFER_MODE_GDS: KvCacheTransferMode.GDS,
+                pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK: (
+                    KvCacheTransferMode.POSIX_DEBUG_FALLBACK
+                ),
+            }
             ret = dreq.kv["retention"]
             ranges = [
                 KvCacheRetentionConfig.TokenRangeRetentionConfig(
                     token_start=r["token_start"],
                     token_end=r.get("token_end"),
                     priority=r["priority"],
+                    duration_ms=(
+                        datetime.timedelta(milliseconds=int(r["duration_ms"]))
+                        if r.get("duration_ms") is not None
+                        else None
+                    ),
                 )
                 for r in ret.get("ranges", [])
             ]
+            dec_dur = ret.get("decode_duration_ms")
             kv_retention = KvCacheRetentionConfig(
                 token_range_retention_configs=ranges,
                 decode_retention_priority=ret.get("decode_priority", 35),
+                decode_duration_ms=(
+                    datetime.timedelta(milliseconds=int(dec_dur)) if dec_dur is not None else None
+                ),
+                transfer_mode=mode_map.get(
+                    int(ret.get("transfer_mode", 0)), KvCacheTransferMode.DRAM
+                ),
+                directory=ret.get("directory") or "",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to reconstruct KvCacheRetentionConfig: %s", exc)
+            if zmq_wire_strict():
+                raise
     if dreq.kv and dreq.kv.get("hints"):
         try:
-            from tensorrt_llm.serve.kv_hints import KvHintsSnapshot
+            from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 
             hdict = dreq.kv["hints"]
             kv_hints = KvHintsSnapshot(wire_json=json.dumps(hdict).encode("utf-8"))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to reconstruct KvHintsSnapshot: %s", exc)
+            if zmq_wire_strict():
+                raise
 
     # Multimodal: unflatten dotted model_inputs back into nested multimodal_data
     # and reconstruct MultimodalInput + MultimodalItemMetadata for native PyExecutor.
@@ -537,6 +611,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
         "disaggregated_params": disagg_params,
         "cache_salt": cache_salt,
         "scheduling_params": sched_params,
+        "conversation_params": conv_params,
         "multimodal_params": mm_params,
     }
     if priority is not None:
@@ -560,13 +635,89 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
     return gen_req
 
 
+def _encode_profile_control_payload(request: Any) -> tuple[int, bytes]:
+    """Encode StartProfileRequest or StopProfileRequest into (sub_tag, JSON payload bytes)."""
+    from tensorrt_llm.executor.request import StartProfileRequest, StopProfileRequest
+
+    ack_addr = getattr(request, "ack_addr", None)
+    ack_endpoint = None
+    ack_hmac_hex = None
+    ack_is_tuple = False
+    if isinstance(ack_addr, tuple) and len(ack_addr) == 2:
+        ack_is_tuple = True
+        ack_endpoint = str(ack_addr[0])
+        ack_hmac_hex = ack_addr[1].hex() if isinstance(ack_addr[1], (bytes, bytearray)) else None
+    elif isinstance(ack_addr, str) and ack_addr:
+        ack_endpoint = ack_addr
+
+    if isinstance(request, StartProfileRequest):
+        cmd = pb.control_pb2.StartProfileCommand(start_step=int(request.start_step or 0))
+        if request.output_dir is not None:
+            cmd.output_dir = str(request.output_dir)
+        if request.num_steps is not None:
+            cmd.num_steps = int(request.num_steps)
+        if request.activities:
+            cmd.activities.extend(str(a) for a in request.activities)
+        admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
+        sub_tag = _PROFILE_SUB_TAG_START
+    elif isinstance(request, StopProfileRequest):
+        admin_req = pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
+        sub_tag = _PROFILE_SUB_TAG_STOP
+    else:
+        raise TypeError(f"Unsupported profile control request: {type(request).__name__}")
+
+    env = {
+        "admin_req_hex": admin_req.SerializeToString().hex(),
+        "ack_endpoint": ack_endpoint,
+        "ack_hmac_hex": ack_hmac_hex,
+        "ack_is_tuple": ack_is_tuple,
+    }
+    return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_profile_control_payload(sub_tag: int, payload: bytes) -> Any:
+    """Decode ChannelTag.CONTROL_REQUEST profile payload back into native Start/StopProfileRequest."""
+    from tensorrt_llm.executor.request import StartProfileRequest, StopProfileRequest
+
+    env = json.loads(payload.decode("utf-8"))
+    admin_req = pb.control_pb2.AdminRequest()
+    admin_req.ParseFromString(bytes.fromhex(env["admin_req_hex"]))
+    ack_addr: Any = None
+    if env.get("ack_endpoint") is not None:
+        if env.get("ack_is_tuple", True) or env.get("ack_hmac_hex") is not None:
+            ack_key = bytes.fromhex(env["ack_hmac_hex"]) if env.get("ack_hmac_hex") else None
+            ack_addr = (str(env["ack_endpoint"]), ack_key)
+        else:
+            ack_addr = str(env["ack_endpoint"])
+
+    cmd_kind = admin_req.WhichOneof("command")
+    if cmd_kind == "start_profile" or sub_tag == _PROFILE_SUB_TAG_START:
+        sp = admin_req.start_profile
+        return StartProfileRequest(
+            output_dir=sp.output_dir if sp.HasField("output_dir") else None,
+            num_steps=int(sp.num_steps) if sp.HasField("num_steps") else None,
+            start_step=int(sp.start_step),
+            activities=list(sp.activities) if sp.activities else None,
+            ack_addr=ack_addr,
+        )
+    if cmd_kind == "stop_profile" or sub_tag == _PROFILE_SUB_TAG_STOP:
+        return StopProfileRequest(ack_addr=ack_addr)
+    raise StrictProtoWireError(f"Unsupported CONTROL_REQUEST admin command: {cmd_kind!r}")
+
+
 # ============================================================================
 # Hooks invoked by proxy.py, worker.py, base_worker.py
 # ============================================================================
 
 
-def proxy_send_request(request_queue: Any, request: Any, *, frontend_id: int = 0) -> bool:
-    """Attempt to send GenerationRequest or CancellingRequest over raw serve_engine.v1 ZMQ frame.
+def proxy_send_request(
+    request_queue: Any,
+    request: Any,
+    *,
+    frontend_id: int = 0,
+    request_sender: Any = None,
+) -> bool:
+    """Attempt to send GenerationRequest / CancellingRequest / ProfileRequest over raw serve_engine.v1 ZMQ frame.
 
     Returns True if sent over raw proto wire, False if caller should fall back to legacy pickle
     (only possible when mode == 'auto'; in 'strict' mode any failure raises StrictProtoWireError).
@@ -576,7 +727,12 @@ def proxy_send_request(request_queue: Any, request: Any, *, frontend_id: int = 0
         return False
     strict = mode == "strict"
 
-    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.executor.request import (
+        CancellingRequest,
+        GenerationRequest,
+        StartProfileRequest,
+        StopProfileRequest,
+    )
 
     consumed_seq = _PROXY_CONSUMED_SEQ.get(frontend_id, 0)
     try:
@@ -584,7 +740,17 @@ def proxy_send_request(request_queue: Any, request: Any, *, frontend_id: int = 0
             cmsg = encode_generation_requests(
                 [request], consumed_frame_seq=consumed_seq, strict=strict
             )
-            send_raw_proto(request_queue, ChannelTag.CLIENT_MESSAGE, frontend_id, cmsg)
+            sent = send_raw_proto(
+                request_queue,
+                ChannelTag.CLIENT_MESSAGE,
+                frontend_id,
+                cmsg,
+                strict=strict,
+                request_sender=request_sender,
+            )
+            if sent == 0:
+                _bump_stat("pickle_fallbacks")
+                return False
             return True
         if isinstance(request, CancellingRequest):
             cmsg = encode_cancel_batch(
@@ -592,7 +758,31 @@ def proxy_send_request(request_queue: Any, request: Any, *, frontend_id: int = 0
                 reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
                 consumed_frame_seq=consumed_seq,
             )
-            send_raw_proto(request_queue, ChannelTag.CLIENT_MESSAGE, frontend_id, cmsg)
+            sent = send_raw_proto(
+                request_queue,
+                ChannelTag.CLIENT_MESSAGE,
+                frontend_id,
+                cmsg,
+                strict=strict,
+                request_sender=request_sender,
+            )
+            if sent == 0:
+                _bump_stat("pickle_fallbacks")
+                return False
+            return True
+        if isinstance(request, (StartProfileRequest, StopProfileRequest)):
+            sub_tag, ctrl_payload = _encode_profile_control_payload(request)
+            sent = send_raw_proto(
+                request_queue,
+                ChannelTag.CONTROL_REQUEST,
+                sub_tag,
+                ctrl_payload,
+                strict=strict,
+                request_sender=request_sender,
+            )
+            if sent == 0:
+                _bump_stat("pickle_fallbacks")
+                return False
             return True
         if strict:
             raise StrictProtoWireError(
@@ -614,11 +804,15 @@ def proxy_send_request(request_queue: Any, request: Any, *, frontend_id: int = 0
 def worker_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, worker: Any = None) -> list[Any]:
     """Decode one verified raw serve_engine.v1 ZMQ frame on rank0 into native request objects.
 
-    Returns a list of GenerationRequest / CancellingRequest / None (shutdown sentinel).
+    Returns a list of GenerationRequest / CancellingRequest / StartProfileRequest /
+    StopProfileRequest / None (shutdown sentinel).
     """
     from tensorrt_llm.executor.request import CancellingRequest
 
-    tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key)
+    tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key)
+    if tag == ChannelTag.CONTROL_REQUEST:
+        _bump_stat("control_frames_recv")
+        return [_decode_profile_control_payload(sub_tag, payload)]
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
         return [None]
@@ -666,7 +860,7 @@ def worker_publish_responses(
 
     from tensorrt_llm.executor.base_worker import _maybe_wrap_response
     from tensorrt_llm.executor.result import ErrorResponse
-    from tensorrt_llm.executor.utils import FRONTEND_ID_SHIFT
+    from tensorrt_llm.executor.utils import frontend_lane_index
 
     # Partition responses by frontend lane
     lanes = getattr(worker, "frontend_result_queues", None)
@@ -682,18 +876,20 @@ def worker_publish_responses(
             wrapped = _maybe_wrap_response(worker, rsp)
 
         cid = getattr(wrapped, "client_id", 0)
-        fid = (
-            (cid >> FRONTEND_ID_SHIFT)
-            if (lanes is not None and isinstance(cid, int) and cid >= 0)
-            else 0
-        )
+        fid = frontend_lane_index(cid, len(lanes)) if lanes is not None else 0
         by_lane.setdefault(fid, []).append(wrapped)
 
+        # Pop worker._results only when the whole request is terminal (matching _send_rsp):
+        # for non-beam n>1, C++ Result.is_final is True only on the final sequence of the request,
+        # while for ZmqStepResult is_request_done explicitly marks full-request completion.
+        inner_res = getattr(wrapped, "result", None)
+        is_req_done = (
+            getattr(inner_res, "is_request_done", getattr(inner_res, "is_final", False))
+            if inner_res is not None
+            else False
+        )
         is_done = isinstance(wrapped, ErrorResponse) or (
-            hasattr(wrapped, "has_error")
-            and (
-                wrapped.has_error() or getattr(getattr(wrapped, "result", None), "is_final", False)
-            )
+            hasattr(wrapped, "has_error") and (wrapped.has_error() or bool(is_req_done))
         )
         if is_done:
             worker._pop_result(cid)
@@ -712,11 +908,20 @@ def worker_publish_responses(
             emit_time_ns=time.monotonic_ns(),
         )
         target_q = lanes[fid] if lanes is not None else worker.result_queue
-        send_raw_proto(target_q, ChannelTag.SERVER_MESSAGE, fid, smsg)
+        sent = send_raw_proto(target_q, ChannelTag.SERVER_MESSAGE, fid, smsg, strict=strict)
+        if sent == 0:
+            _bump_stat("pickle_fallbacks")
+            return False
     return True
 
 
-def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: int = 0) -> Any:
+def proxy_decode_raw_frame(
+    raw_bytes: bytes,
+    hmac_key: bytes,
+    *,
+    frontend_id: int = 0,
+    results_map: dict[int, Any] | None = None,
+) -> Any:
     """Decode one verified raw serve_engine.v1 ServerMessage ZMQ frame on the proxy.
 
     Returns a list of ZmqStepResponse / ErrorResponse, or None on SHUTDOWN_SENTINEL.
@@ -740,9 +945,23 @@ def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: in
         from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
 
         # Coalesce multi-beam rows belonging to the same request into one multi-beam
-        # ZmqStepResponse so GenerationResult._handle_response (which iterates
-        # `for beam_idx in range(len(output_token_ids))`) receives all beams together
-        # instead of overwriting beam 0 with each beam's single-element list.
+        # ZmqStepResponse ONLY when beam search is active for that request. Non-beam
+        # n > 1 / best_of > 1 rows carry independent sequences indexed by sequence_index
+        # and MUST remain separate ZmqStepResponse objects so GenerationResult._handle_sequence
+        # updates each sequence independently and never smears is_final across sequences.
+        def _is_beam_row(cid: int, res_obj: Any) -> bool:
+            if results_map is not None:
+                gen_res = results_map.get(cid)
+                sp = getattr(gen_res, "sampling_params", None)
+                if sp is not None:
+                    return bool(getattr(sp, "use_beam_search", False))
+            # Fallback when results_map is not supplied (unit tests / offline decode):
+            # beam rows carry replace_from != NO_REPLACE_FROM.
+            return (
+                res_obj is not None
+                and getattr(res_obj, "replace_from", wc.NO_REPLACE_FROM) != wc.NO_REPLACE_FROM
+            )
+
         grouped: list[Any] = []
         beam_group_by_key: dict[int, Any] = {}
         for sr in step_rsps:
@@ -757,6 +976,7 @@ def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: in
                 and prev.result is not None
                 and res is not None
                 and res.sequence_index != prev.result.sequence_index
+                and (_is_beam_row(key, res) or _is_beam_row(key, prev.result))
             ):
                 prev_res = prev.result
                 prev_res.output_token_ids.extend(res.output_token_ids)
@@ -772,7 +992,8 @@ def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: in
                 prev_res.is_final = prev_res.is_final or res.is_final
                 prev_res.is_request_done = prev_res.is_request_done or res.is_request_done
                 continue
-            beam_group_by_key[key] = sr
+            if _is_beam_row(key, res):
+                beam_group_by_key[key] = sr
             grouped.append(sr)
 
         out: list[Any] = []
@@ -784,6 +1005,12 @@ def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: in
             lp_res = None
             perf_dict = None
             if res is not None:
+                # For non-beam n > 1, GenerationResult._handle_response sets self._done =
+                # response_result.is_final and proxy.py pops self._results[cid] on res.result.is_final.
+                # Reflect whole-request completion (ROW_FLAG_REQUEST_DONE) in res.is_final so an
+                # early-finishing sequence does not prematurely finalize the remaining sequences.
+                if not _is_beam_row(sr.client_id, res):
+                    res.is_final = bool(res.is_request_done)
                 if isinstance(res.prompt_logprobs, dict) and "entries" in res.prompt_logprobs:
                     lp_res = LogProbsResult(prompt=res.prompt_logprobs["entries"])
                 if isinstance(res.request_perf_metrics, dict):

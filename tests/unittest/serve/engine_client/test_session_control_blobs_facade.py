@@ -767,3 +767,200 @@ def test_postproc_pool_ordering_and_multi_frontend_helpers():
             await pool.aclose()
 
     asyncio.run(_run())
+
+
+def test_selfreview_client_regressions(tmp_path, monkeypatch):
+    """Regressions for K3, K5, K9, K11/K34, K14, K15, K25, K29, K31."""
+    from tensorrt_llm.serve.engine_client.capabilities import CapabilityCache
+    from tensorrt_llm.serve.engine_client.errors import EngineProtocolError
+    from tensorrt_llm.serve.engine_client.facade import (
+        _concat_streaming_tensors,
+        _SeqDetokenizer,
+        _trim_stop_sequence,
+    )
+    from tensorrt_llm.serve.engine_client.request_mapper import RequestMapper
+
+    # K14: _concat_streaming_tensors concatenates dim=0 into single TensorData & trims on stop
+    t1 = TensorData(pb.common_pb2.DTYPE_F32, (2, 2), struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+    t2 = TensorData(pb.common_pb2.DTYPE_F32, (1, 2), struct.pack("<2f", 5.0, 6.0))
+    merged = _concat_streaming_tensors(t1, t2)
+    assert isinstance(merged, TensorData)
+    assert merged.shape == (3, 2)
+    assert merged.raw == t1.raw + t2.raw
+
+    out_stub = dataclasses.make_dataclass(
+        "OutStub",
+        [
+            "token_ids",
+            "logprobs",
+            "text",
+            "stop_reason",
+            "generation_logits",
+            "additional_generation_outputs",
+        ],
+    )(
+        token_ids=[10, 11, 12],
+        logprobs=[-0.1, -0.2, -0.3],
+        text="hello stop",
+        stop_reason=None,
+        generation_logits=merged,
+        additional_generation_outputs={"custom_gen": merged},
+    )
+    detok = _SeqDetokenizer(
+        MockTokenizer(),
+        detokenize=True,
+        skip_special_tokens=True,
+        spaces_between_special_tokens=True,
+        stop_strings=["stop"],
+        include_stop_str_in_output=False,
+    )
+    _trim_stop_sequence(
+        out_stub,
+        detok,
+        stop_index=0,
+        stop_entries=[("stop", (12,))],
+        include_stop=False,
+    )
+    assert out_stub.token_ids == [10, 11]
+    assert out_stub.generation_logits.shape == (2, 2)
+    assert out_stub.additional_generation_outputs["custom_gen"].shape == (2, 2)
+
+    # K31: Client RequestMapper enforces TRTLLM_MEDIA_ALLOWED_LOCAL_PATH and sends bytes (not path)
+    img_file = tmp_path / "img.jpg"
+    img_file.write_bytes(b"\xff\xd8\xff\xe0test-jpeg")
+    cache = CapabilityCache(make_full_capabilities())
+    mapper = RequestMapper(cache, tokenizer=MockTokenizer())
+    monkeypatch.delenv("TRTLLM_MEDIA_ALLOWED_LOCAL_PATH", raising=False)
+    with pytest.raises(ValueError, match="Local media paths are not accepted"):
+        asyncio.run(
+            mapper.map_request(
+                handle=1,
+                prompt_token_ids=[1, 2],
+                sampling_params=SimpleSP(),
+                multimodal_input={"multi_modal_data": {"image": [str(img_file)]}},
+            )
+        )
+    monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_LOCAL_PATH", str(tmp_path))
+    mapped_local = asyncio.run(
+        mapper.map_request(
+            handle=2,
+            prompt_token_ids=[1, 2],
+            sampling_params=SimpleSP(),
+            multimodal_input={"multi_modal_data": {"image": [str(img_file)]}},
+        )
+    )
+    assert mapped_local.request.mm.media[0].WhichOneof("source") == "data"
+    assert mapped_local.request.mm.media[0].data == b"\xff\xd8\xff\xe0test-jpeg"
+
+    async def _run() -> None:
+        # K11/K34: BlobClient rejects unnegotiated shm and cuda_ipc reads
+        restricted_blobs = BlobClient(
+            None,
+            allowed_deliveries=[
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ],
+        )
+        shm_loc = wire_codec.write_shm_bytes(b"abcd")
+        try:
+            with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_SHM"):
+                await restricted_blobs.read_tensor_ref(
+                    pb.common_pb2.TensorRef(dtype=pb.common_pb2.DTYPE_U8, shape=[4], shm=shm_loc)
+                )
+            with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_SHM"):
+                await restricted_blobs.read_payload_ref(shm=shm_loc)
+        finally:
+            wire_codec.unlink_shm(shm_loc)
+        with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_CUDA_IPC"):
+            await restricted_blobs.read_tensor_ref(
+                pb.common_pb2.TensorRef(
+                    dtype=pb.common_pb2.DTYPE_U8,
+                    shape=[4],
+                    cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                        mem_handle=b"\x01" * 64, offset=0, size=4
+                    ),
+                )
+            )
+
+        # K3 + K15 + K25 + K29: End-to-end against MockServeEngineServer
+        srv = MockServeEngineServer()
+        # Force tiny inline limit so generate_async triggers async BlobService.UploadBlob!
+        srv.capabilities.tensor.max_inline_bytes = 4
+        del srv.capabilities.tensor.deliveries[:]
+        srv.capabilities.tensor.deliveries.extend(
+            [
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ]
+        )
+        endpoint = await srv.start()
+        lost_calls: list[Any] = []
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=MockTokenizer(),
+            check_tokenizer_fingerprint=False,
+            health_poll_interval=0.05,
+            engine_lost_timeout=0.12,
+            on_engine_lost=lambda f: lost_calls.append(f),
+            tensor_delivery=[
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ],
+        )
+        await facade.start(start_health_watcher=True)
+        try:
+            # K15: _extract_prompt_tokens preserves multi_modal_embeddings and input_processor extra
+            _, _, mm_emb = facade._extract_prompt_tokens(
+                {
+                    "prompt_token_ids": [1, 2],
+                    "multi_modal_embeddings": [t1],
+                },
+                SimpleSP(),
+            )
+            assert mm_emb is not None and "multi_modal_embeddings" in mm_emb
+
+            facade.input_processor = lambda inp, sp: ([1, 2, 3], {"model_inputs": {"x": [1, 2]}})
+            p_ids, _, mm_extra = facade._extract_prompt_tokens({"prompt": "hi"}, SimpleSP())
+            assert p_ids == [1, 2, 3]
+            assert mm_extra == {"model_inputs": {"x": [1, 2]}}
+            facade.input_processor = None
+
+            # K3: generate_async transparently handles large async UploadBlob without raising ValueError
+            big_img = b"\x89PNG" + b"0" * 64
+            prom = facade.generate_async(
+                {
+                    "prompt_token_ids": [10],
+                    "multimodal_input": {
+                        "mode": "media",
+                        "media": [{"modality": "image", "data": big_img}],
+                    },
+                },
+                SimpleSP(max_tokens=4),
+                streaming=False,
+            )
+            res = await prom.aresult()
+            assert res.finished is True
+            assert len(srv.blobs) >= 1
+
+            # K25: SessionClient.reconnect(channel=...) rebinds BlobClient in-place
+            old_blob_client = facade.blobs
+            new_ch = grpc.aio.insecure_channel(endpoint)
+            try:
+                await facade.session.reconnect(channel=new_ch, timeout=5.0, max_attempts=1)
+                assert facade.session.blob_client is old_blob_client
+                assert facade._mapper._blob_client is old_blob_client
+                assert old_blob_client._channel is new_ch
+            finally:
+                await facade.session.reconnect(channel=facade._channel, timeout=5.0, max_attempts=1)
+                await new_ch.close()
+
+            # K29: Graceful draining does NOT trigger _mark_engine_lost even past engine_lost_timeout
+            facade.session._state.draining = True
+            srv.health_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            await asyncio.sleep(0.25)
+            assert lost_calls == []
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())

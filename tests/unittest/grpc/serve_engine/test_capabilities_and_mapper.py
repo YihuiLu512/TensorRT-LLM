@@ -456,3 +456,132 @@ def test_request_mapper_all_19_fields() -> None:
     assert mapped.registered_logits_processors == ["custom_bias"]
     assert mapped.sampling_params.logit_bias_sparse == {7: 2.5, 8: -3.0}
     assert mapped.sampling_params.logprobs_mode == "processed"
+
+
+def test_security_and_correctness_validation_gates(tmp_path) -> None:
+    """Regressions for K11, K27, K31, K34, K35, K37."""
+    llm = FakeLLM(disagg_backend="nixl", modalities=("image", "video"))
+    caps = CapabilitiesBuilder(
+        llm, model_name="m-sec", enable_shm=False, enable_cuda_ipc=False
+    ).build()
+
+    # K31: file:// and bare paths rejected in MediaItem.url
+    for bad_url in ("file:///etc/passwd", "/etc/passwd", "ftp://example.com/a.jpg"):
+        req_media = make_basic_request(
+            mm=pb.request_pb2.MultimodalInput(
+                mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+                media=[
+                    pb.request_pb2.MediaItem(
+                        modality=pb.common_pb2.MODALITY_IMAGE,
+                        url=bad_url,
+                    )
+                ],
+            )
+        )
+        err = validate_request(req_media, caps)
+        assert err is not None
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+    # K11 & K34: unnegotiated shm and cuda_ipc rejected in validate_request
+    req_shm = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pixel_values",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[2],
+                        shm=pb.common_pb2.ShmLocation(name="seg_ok", offset=0, size=8),
+                    ),
+                )
+            ],
+        )
+    )
+    err_shm = validate_request(req_shm, caps)
+    assert err_shm is not None and err_shm.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+    req_ipc = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pixel_values",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[2],
+                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                            mem_handle=b"\x01" * 64, offset=0, size=8
+                        ),
+                    ),
+                )
+            ],
+        )
+    )
+    err_ipc = validate_request(req_ipc, caps)
+    assert err_ipc is not None and err_ipc.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+    # K35: kv.retention.transfer_mode GDS / POSIX_DEBUG_FALLBACK & arbitrary directory rejected
+    req_kv_dir = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            retention=pb.request_pb2.KvRetention(
+                decode_priority=35,
+                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+                directory=str(tmp_path),
+            )
+        )
+    )
+    err_kv = validate_request(req_kv_dir, caps, allowed_kv_offload_dir=None)
+    assert err_kv is not None
+    # Contained subdir allowed when allowed_kv_offload_dir configured
+    sub = tmp_path / "allowed"
+    sub.mkdir()
+    req_kv_ok = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            retention=pb.request_pb2.KvRetention(
+                decode_priority=35,
+                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+                directory=str(sub),
+            )
+        )
+    )
+    assert validate_request(req_kv_ok, caps, allowed_kv_offload_dir=str(tmp_path)) is None
+    # Escape outside allowed_kv_offload_dir rejected
+    req_kv_esc = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            retention=pb.request_pb2.KvRetention(
+                decode_priority=35,
+                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+                directory="/etc",
+            )
+        )
+    )
+    assert validate_request(req_kv_esc, caps, allowed_kv_offload_dir=str(tmp_path)) is not None
+
+    # K37: non-empty mac when INTEGRITY_SCHEME_NONE rejected fail-closed
+    kv_h = pb.disagg_pb2.KvHandoff(disagg_request_id=99, ctx_endpoint="127.0.0.1:8000")
+    req_mac = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=99,
+            handoff=pb.disagg_pb2.SignedHandoff(
+                handoff_bytes=kv_h.SerializeToString(), key_id="k1", mac=b"forged"
+            ),
+        ),
+    )
+    err_mac = validate_request(req_mac, caps)
+    assert err_mac is not None and err_mac.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+
+    # K27: GENERATION_ONLY falls back to dp.schedule_style when handoff.schedule_style is UNSPECIFIED
+    req_gen = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=99,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_h.SerializeToString()),
+        ),
+    )
+    assert validate_request(req_gen, caps) is None
+    mapped_gen = map_request(req_gen, caps)
+    assert mapped_gen.disaggregated_params is not None
+    assert int(mapped_gen.disaggregated_params.schedule_style) == 1

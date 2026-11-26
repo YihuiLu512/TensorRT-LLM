@@ -366,6 +366,8 @@ def _incoming_requests(request_queue: IpcQueue, worker: Any = None):
     one list of pickled requests. ``request_queue.get()`` has already
     authenticated that message, and with it every payload inside.
     """
+    strict_se_wire = (os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                     "off").strip().lower() == "strict")
     while (msg := request_queue.get()) is not None:
         if isinstance(
                 msg,
@@ -381,9 +383,23 @@ def _incoming_requests(request_queue: IpcQueue, worker: Any = None):
                     return
                 yield item
         elif isinstance(msg, list):
+            if strict_se_wire:
+                from tensorrt_llm.executor.serve_engine_zmq.transport import \
+                    StrictProtoWireError
+
+                raise StrictProtoWireError(
+                    "Strict serve_engine ZMQ mode rejected pickled request list batch"
+                )
             for payload in msg:
                 yield pickle.loads(payload)  # nosec B301
         else:
+            if strict_se_wire:
+                from tensorrt_llm.executor.serve_engine_zmq.transport import \
+                    StrictProtoWireError
+
+                raise StrictProtoWireError(
+                    f"Strict serve_engine ZMQ mode rejected non-proto message {type(msg).__name__}"
+                )
             yield msg
 
 
@@ -478,11 +494,17 @@ def worker_main(
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
+        _se_zmq_mode = os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                      "off").strip().lower()
+        _se_wire_enabled = _se_zmq_mode not in ("", "0", "off", "false")
+        _se_wire_strict = _se_zmq_mode == "strict"
         request_queue = IpcQueue(worker_queues.request_queue_addr,
                                  is_server=multi_frontend_addrs is not None,
                                  socket_type=zmq.PULL if multi_frontend_addrs
                                  is not None else zmq.PAIR,
-                                 name="worker_request_queue")
+                                 name="worker_request_queue",
+                                 serve_engine_wire_enabled=_se_wire_enabled,
+                                 serve_engine_wire_strict=_se_wire_strict)
         worker_init_status_queue = IpcQueue(
             worker_queues.worker_init_status_queue_addr,
             is_server=False,

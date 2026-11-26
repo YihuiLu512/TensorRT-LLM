@@ -465,7 +465,7 @@ def _convert_kv_event(raw: Any, fallback_id: int) -> Any:
                 )
             )
         ev.updated.CopyFrom(upd)
-    elif etype == "all_cleared":
+    elif etype in ("all_cleared", "all_blocks_cleared"):
         ev.kind = pb.stats_pb2.KV_EVENT_KIND_ALL_CLEARED
         ev.all_cleared.CopyFrom(pb.stats_pb2.KvEventAllCleared())
     return ev
@@ -505,8 +505,13 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
         )
         self._iter_stats_ring: deque[Any] = deque(maxlen=iter_max)
         self._kv_events_ring: deque[Any] = deque(maxlen=_DEFAULT_KV_EVENTS_BUFFER)
-        self._kv_events_truncated = False
         self._kv_event_seq = 0
+        # Monotonic truncation watermark: updated when backend reports truncated=True or
+        # when the ring evicts an event. Each consumer (SubscribeKvEvents / GetKvEvents)
+        # tracks its own cursor independently against this watermark and ring[0].event_id.
+        self._kv_events_truncated_at_seq = 0
+        self._kv_events_pull_cursor = 0
+        self._kv_events_pull_trunc_seen = 0
         self._kv_events_cond = asyncio.Condition()
         self._probe_future: asyncio.Future[Any] | None = None
 
@@ -522,16 +527,22 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
         return pb_stat
 
     async def publish_kv_events(self, events: list[Any], *, truncated: bool = False) -> None:
-        """Publish KV events into the buffer and wake any active SubscribeKvEvents streams."""
+        """Publish KV events into the append-only ring buffer and wake active subscribers."""
         async with self._kv_events_cond:
-            if truncated:
-                self._kv_events_truncated = True
             for raw in events:
                 self._kv_event_seq += 1
                 pb_ev = _convert_kv_event(raw, self._kv_event_seq)
                 if len(self._kv_events_ring) == self._kv_events_ring.maxlen:
-                    self._kv_events_truncated = True
+                    self._kv_events_truncated_at_seq = max(
+                        self._kv_events_truncated_at_seq,
+                        int(self._kv_events_ring[0].event_id),
+                    )
                 self._kv_events_ring.append(pb_ev)
+            if truncated:
+                self._kv_events_truncated_at_seq = max(
+                    self._kv_events_truncated_at_seq,
+                    self._kv_event_seq,
+                )
             self._kv_events_cond.notify_all()
 
     def _current_capabilities_with_loras(self) -> Any:
@@ -912,25 +923,37 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
         await self._poll_backend_kv_events()
 
         last_sent_id = int(request.from_event_id) if request.HasField("from_event_id") else None
+        trunc_seen_seq = 0
         first_iter = True
         while not context.cancelled():
             async with self._kv_events_cond:
+                ring_oldest = (
+                    int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
+                )
                 if last_sent_id is None and first_iter:
-                    # Unset from_event_id: start from live position (deliver current buffered
-                    # only if explicitly requested; otherwise wait for new events unless already queued).
                     pending = list(self._kv_events_ring)
+                    gap_truncated = (
+                        ring_oldest is not None and ring_oldest > 1
+                    ) or self._kv_events_truncated_at_seq > trunc_seen_seq
                 elif last_sent_id is None:
                     pending = []
+                    gap_truncated = self._kv_events_truncated_at_seq > trunc_seen_seq
                 else:
                     pending = [e for e in self._kv_events_ring if e.event_id > last_sent_id]
-                trunc = self._kv_events_truncated
+                    gap_truncated = (
+                        ring_oldest is not None and last_sent_id + 1 < ring_oldest
+                    ) or self._kv_events_truncated_at_seq > max(trunc_seen_seq, last_sent_id)
+                trunc = bool(gap_truncated)
                 if pending:
                     last_sent_id = pending[-1].event_id
+                    trunc_seen_seq = max(trunc_seen_seq, self._kv_events_truncated_at_seq)
                     first_iter = False
                 else:
                     first_iter = False
                     if last_sent_id is None:
                         last_sent_id = self._kv_event_seq
+                    if trunc:
+                        trunc_seen_seq = max(trunc_seen_seq, self._kv_events_truncated_at_seq)
                     try:
                         async with asyncio.timeout(0.25):
                             await self._kv_events_cond.wait()
@@ -962,17 +985,24 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
         await self._poll_backend_kv_events()
         max_count = int(request.max_count)
         async with self._kv_events_cond:
+            ring_oldest = int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
+            unseen = [e for e in self._kv_events_ring if e.event_id > self._kv_events_pull_cursor]
             if max_count > 0:
-                events = [
-                    self._kv_events_ring.popleft()
-                    for _ in range(min(max_count, len(self._kv_events_ring)))
-                ]
+                events = unseen[:max_count]
             else:
-                events = list(self._kv_events_ring)
-                self._kv_events_ring.clear()
-            trunc = self._kv_events_truncated
-            self._kv_events_truncated = False
-        return pb.stats_pb2.KvEventBatch(events=events, truncated=trunc)
+                events = unseen
+            trunc = (ring_oldest is not None and self._kv_events_pull_cursor + 1 < ring_oldest) or (
+                self._kv_events_truncated_at_seq
+                > max(self._kv_events_pull_trunc_seen, self._kv_events_pull_cursor)
+            )
+            if events:
+                self._kv_events_pull_cursor = int(events[-1].event_id)
+            else:
+                self._kv_events_pull_cursor = max(self._kv_events_pull_cursor, self._kv_event_seq)
+            self._kv_events_pull_trunc_seen = max(
+                self._kv_events_pull_trunc_seen, self._kv_events_truncated_at_seq
+            )
+        return pb.stats_pb2.KvEventBatch(events=events, truncated=bool(trunc))
 
     async def _poll_backend_kv_events(self) -> int:
         getter = getattr(self._llm, "get_kv_cache_events", None)

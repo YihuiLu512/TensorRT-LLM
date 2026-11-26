@@ -197,22 +197,64 @@ class _RequestSender:
                     self._stopping = True
                     send_sentinel = self._send_sentinel
                     break
-                batch = [
-                    self._pending.popleft()
-                    for _ in range(min(len(self._pending), self.MAX_BATCH_SIZE))
-                ]
+                item = self._pending.popleft()
+                if isinstance(
+                        item,
+                        tuple) and len(item) == 2 and item[0] == "__raw__":
+                    batch = None
+                    raw_frame = item[1]
+                else:
+                    raw_frame = None
+                    batch = [item]
+                    while (self._pending and len(batch) < self.MAX_BATCH_SIZE
+                           and not (isinstance(self._pending[0], tuple)
+                                    and len(self._pending[0]) == 2
+                                    and self._pending[0][0] == "__raw__")):
+                        batch.append(self._pending.popleft())
             try:
-                self._request_queue.put(batch)
+                if raw_frame is not None:
+                    self._request_queue.setup_lazily()
+                    self._request_queue._send_data(raw_frame)
+                else:
+                    self._request_queue.put(batch)
             except Exception as e:
-                # The payloads are already pickled, so this is a transport
+                # The payloads are already serialized, so this is a transport
                 # error, which the proxy treats as fatal.
                 self._error_queue.put_nowait(e)
         if send_sentinel:
             # A bare None, not a batch: the worker stops at a top-level None.
             try:
-                self._request_queue.put_noblock(None, retry=4)
+                if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                  "off").strip().lower() not in (
+                                      "",
+                                      "0",
+                                      "off",
+                                      "false",
+                                  ):
+                    from tensorrt_llm.executor.serve_engine_zmq.bridge import (
+                        dump_wire_stats_if_configured, send_shutdown_sentinel)
+
+                    try:
+                        send_shutdown_sentinel(self._request_queue)
+                    finally:
+                        dump_wire_stats_if_configured()
+                else:
+                    self._request_queue.put_noblock(None, retry=4)
             except Exception as e:
                 self._error_queue.put_nowait(e)
+
+    def send_raw(self, raw_frame: bytes) -> None:
+        """Queue a pre-packed raw serve_engine ZMQ frame on the single writer thread."""
+        with self._cond:
+            if self._closed:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run,
+                                                daemon=True,
+                                                name="proxy_request_sender")
+                self._thread.start()
+            self._pending.append(("__raw__", raw_frame))
+            self._cond.notify()
 
 
 def _create_request_sender(request_queue: IpcQueue,
@@ -613,6 +655,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _setup_queues(self) -> WorkerCommIpcAddrs:
         frontend_result_addrs = None
+        _se_zmq_mode = os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                      "off").strip().lower()
+        _se_wire_enabled = _se_zmq_mode not in ("", "0", "off", "false")
+        _se_wire_strict = _se_zmq_mode == "strict"
         if self._num_frontends > 1:
             # The rank0 worker BINDS the request ingress (PULL) so every
             # frontend can PUSH-connect; each frontend (incl. this launcher,
@@ -623,21 +669,30 @@ class GenerationExecutorProxy(GenerationExecutor):
             frontend_result_addrs = [(multi_frontend_result_addr(ipc_dir,
                                                                  i), hmac_key)
                                      for i in range(self._num_frontends)]
-            self.request_queue = IpcQueue(request_addr,
-                                          is_server=False,
-                                          socket_type=zmq.PUSH,
-                                          name="proxy_request_queue")
+            self.request_queue = IpcQueue(
+                request_addr,
+                is_server=False,
+                socket_type=zmq.PUSH,
+                name="proxy_request_queue",
+                serve_engine_wire_enabled=_se_wire_enabled,
+                serve_engine_wire_strict=_se_wire_strict)
             self._request_sender = _create_request_sender(
                 self.request_queue, self._error_queue)
-            self.result_queue = FusedIpcQueue(frontend_result_addrs[0],
-                                              is_server=True,
-                                              fuse_message=False,
-                                              socket_type=zmq.PULL,
-                                              name="proxy_result_queue")
+            self.result_queue = FusedIpcQueue(
+                frontend_result_addrs[0],
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                name="proxy_result_queue",
+                serve_engine_wire_enabled=_se_wire_enabled,
+                serve_engine_wire_strict=_se_wire_strict)
         else:
             request_addr = None
-            self.request_queue = IpcQueue(is_server=True,
-                                          name="proxy_request_queue")
+            self.request_queue = IpcQueue(
+                is_server=True,
+                name="proxy_request_queue",
+                serve_engine_wire_enabled=_se_wire_enabled,
+                serve_engine_wire_strict=_se_wire_strict)
             self._request_sender = _create_request_sender(
                 self.request_queue, self._error_queue)
             # TODO[chunweiy]: Unify IpcQueue and FusedIpcQueue
@@ -648,7 +703,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 fuse_message=False,
                 socket_type=zmq.PULL
                 if self.enable_postprocess_parallel else zmq.PAIR,
-                name="proxy_result_queue")
+                name="proxy_result_queue",
+                serve_engine_wire_enabled=_se_wire_enabled,
+                serve_engine_wire_strict=_se_wire_strict)
         self.worker_init_status_queue = IpcQueue(
             is_server=True,
             socket_type=zmq.ROUTER,
@@ -898,7 +955,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             fid = getattr(self, "_frontend_id", 0)
             hmac_key = self.result_queue.queue.hmac_key
-            res = proxy_decode_raw_frame(res[1], hmac_key, frontend_id=fid)
+            res = proxy_decode_raw_frame(res[1],
+                                         hmac_key,
+                                         frontend_id=fid,
+                                         results_map=self._results)
             if res is None:
                 return False
 
@@ -1229,7 +1289,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                 proxy_send_request
 
             fid = getattr(self, "_frontend_id", 0)
-            if proxy_send_request(self.request_queue, request, frontend_id=fid):
+            if proxy_send_request(self.request_queue,
+                                  request,
+                                  frontend_id=fid,
+                                  request_sender=self._request_sender):
                 return
         if self._request_sender is None:
             self.request_queue.put(request)
@@ -1748,11 +1811,17 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._resource_governor_queue = None
 
         hmac_key = bytes.fromhex(attach_info["hmac_key"])
+        _se_zmq_mode = os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                      "off").strip().lower()
+        _se_wire_enabled = _se_zmq_mode not in ("", "0", "off", "false")
+        _se_wire_strict = _se_zmq_mode == "strict"
         self.request_queue = IpcQueue(
             (attach_info["request_addr"], hmac_key),
             is_server=False,
             socket_type=zmq.PUSH,
-            name=f"frontend_{frontend_id}_request_queue")
+            name=f"frontend_{frontend_id}_request_queue",
+            serve_engine_wire_enabled=_se_wire_enabled,
+            serve_engine_wire_strict=_se_wire_strict)
         self._request_sender = _create_request_sender(self.request_queue,
                                                       self._error_queue)
         self.result_queue = FusedIpcQueue(
@@ -1760,7 +1829,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             is_server=True,
             fuse_message=False,
             socket_type=zmq.PULL,
-            name=f"frontend_{frontend_id}_result_queue")
+            name=f"frontend_{frontend_id}_result_queue",
+            serve_engine_wire_enabled=_se_wire_enabled,
+            serve_engine_wire_strict=_se_wire_strict)
 
         # Stats / KV events / disagg params share the rank0 worker's stats
         # RPC server with the launcher (ROUTER socket, multi-client).

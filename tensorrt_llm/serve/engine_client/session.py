@@ -17,6 +17,7 @@ from typing import Any
 import grpc
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
 
 from .blobs import BlobClient
 from .capabilities import CapabilityCache
@@ -214,6 +215,8 @@ class SessionClient:
         self._connected = False
         self._last_error: BaseException | None = None
         self._iteration_stats_buffer: collections.deque[Any] = collections.deque(maxlen=1024)
+        self._release_tasks: set[asyncio.Task[Any]] = set()
+        self._handles_with_remote_blobs: set[int] = set()
 
     @property
     def state(self) -> SessionState | None:
@@ -320,13 +323,16 @@ class SessionClient:
                 f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}"
             ) from exc
         except grpc.aio.AioRpcError as exc:
+            call.cancel()
             raise EngineStartupError(
                 f"SessionOpen failed ({exc.code().name}): {exc.details()}"
             ) from exc
 
         if first is grpc.aio.EOF or first is None:
+            call.cancel()
             raise EngineStartupError("SessionService.Stream closed before SessionAccepted")
         if first.WhichOneof("payload") != "accepted":
+            call.cancel()
             raise EngineProtocolError(
                 f"Expected SessionAccepted as first ServerMessage, got {first.WhichOneof('payload')!r}"
             )
@@ -340,6 +346,14 @@ class SessionClient:
 
         self._capabilities.update(acc.capabilities)
         self._blob_client.set_session_id(acc.session_id)
+        # K11/K34: Restrict inbound SHM/CUDA_IPC resolution to deliveries negotiated by both peers.
+        client_deliv = set(int(d) for d in self._tensor_delivery)
+        if acc.capabilities.HasField("tensor") and acc.capabilities.tensor.deliveries:
+            server_deliv = set(int(d) for d in acc.capabilities.tensor.deliveries)
+            negotiated = client_deliv & server_deliv
+        else:
+            negotiated = client_deliv
+        self._blob_client.set_allowed_deliveries(negotiated)
         self._state = SessionState(
             session_id=int(acc.session_id),
             version_major=int(acc.version.major),
@@ -368,7 +382,8 @@ class SessionClient:
         if channel is not None:
             self._channel = channel
             self._stub = pb.session_pb2_grpc.SessionServiceStub(channel)
-            self._blob_client = BlobClient(channel)
+            # K25: Rebind channel in-place so ServeEngineLLM and RequestMapper keep the same BlobClient.
+            self._blob_client.rebind_channel(channel)
             self._decoder = FrameDecoder(self._blob_client)
 
         last_exc: BaseException | None = None
@@ -436,6 +451,13 @@ class SessionClient:
             pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
             "Session stream closed",
         )
+        if self._release_tasks:
+            for t in list(self._release_tasks):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*list(self._release_tasks), return_exceptions=True)
+            self._release_tasks.clear()
+        self._handles_with_remote_blobs.clear()
         self._decoder.clear_all()
         self._blob_client.cleanup_shm()
 
@@ -736,6 +758,7 @@ class SessionClient:
                 if err_info is not None:
                     self._inflight.pop(handle, None)
                     self._decoder.clear_handle(handle)
+                    self._cleanup_handle_resources(handle, release_remote=False)
                     exc = error_info_to_exception(
                         err_info,
                         target=self._endpoint,
@@ -750,6 +773,7 @@ class SessionClient:
         for handle, err_info in rejected_by_handle.items():
             stream = self._inflight.pop(handle, None)
             self._decoder.clear_handle(handle)
+            self._cleanup_handle_resources(handle, release_remote=False)
             if stream is not None:
                 exc = error_info_to_exception(
                     err_info,
@@ -759,10 +783,80 @@ class SessionClient:
                 )
                 stream._mark_rejected(exc)
 
+    def _frame_references_remote_blobs(self, frame: Any) -> set[int]:
+        """Return request handles in *frame* that reference remote BlobStore/SHM output resources."""
+        handles: set[int] = set()
+        if not frame.extras or not frame.handle:
+            return handles
+        row_count = len(frame.handle) // 8
+        if row_count <= 0:
+            return handles
+        try:
+            row_handles = wire_codec._unpack_col(frame.handle, "Q", row_count, "handle")
+            extra_indices = (
+                wire_codec._unpack_col(frame.extra_index, "I", len(frame.extras), "extra_index")
+                if frame.extra_index
+                else list(range(len(frame.extras)))
+            )
+        except Exception:
+            return handles
+        for extra_idx, extra in zip(extra_indices, frame.extras):
+            if not (0 <= extra_idx < row_count):
+                continue
+            has_remote = False
+            if extra.HasField("prompt_info"):
+                pi = extra.prompt_info
+                if pi.HasField("prompt_logprobs") and pi.prompt_logprobs.WhichOneof(
+                    "payload_ref"
+                ) in ("blob", "shm"):
+                    has_remote = True
+                for t in pi.tensors:
+                    if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm"):
+                        has_remote = True
+            for t in extra.tensors:
+                if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm"):
+                    has_remote = True
+            if extra.HasField("final_info"):
+                for t in extra.final_info.tensors:
+                    if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm"):
+                        has_remote = True
+            if has_remote:
+                handles.add(int(row_handles[extra_idx]))
+        return handles
+
+    def _cleanup_handle_resources(self, handle: int, *, release_remote: bool) -> None:
+        """K9: Reclaim client-owned input SHM and release remote output blobs for *handle*."""
+        h = int(handle)
+        self._blob_client.cleanup_handle_shm(h)
+        had_remote = h in self._handles_with_remote_blobs
+        self._handles_with_remote_blobs.discard(h)
+        if not (release_remote and had_remote and self._connected and not self._closing):
+            return
+        if self._blob_client._stub is None or self.session_id == 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _release_one(target_handle: int, sid: int) -> None:
+            try:
+                await self._blob_client.release_blobs(handles=[target_handle], session_id=sid)
+            except Exception as exc:
+                logger.debug(
+                    "ReleaseBlobs(handle=%d) after completion failed: %r", target_handle, exc
+                )
+
+        task = loop.create_task(_release_one(h, self.session_id))
+        self._release_tasks.add(task)
+        task.add_done_callback(self._release_tasks.discard)
+
     async def _apply_frame(self, frame: Any) -> None:
         # O1: Apply piggybacked acks BEFORE frame rows.
         for ack in frame.acks:
             self._apply_submit_ack(ack)
+
+        self._handles_with_remote_blobs.update(self._frame_references_remote_blobs(frame))
 
         # Decode columnar rows and route by handle.
         decoded_rows = await self._decoder.decode(frame, resolve_tensors=self._resolve_tensors)
@@ -773,6 +867,7 @@ class SessionClient:
             if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
                 self._inflight.pop(row.handle, None)
                 self._decoder.clear_handle(row.handle)
+                self._cleanup_handle_resources(row.handle, release_remote=True)
                 if row.error is not None:
                     exc = error_info_to_exception(
                         row.error,
@@ -789,6 +884,7 @@ class SessionClient:
                 continue
             if row.is_request_done:
                 self._inflight.pop(row.handle, None)
+                self._cleanup_handle_resources(row.handle, release_remote=True)
             stream._push_row(row)
 
         # Non-barrier piggybacked notifications (applied after frame rows per output.proto).

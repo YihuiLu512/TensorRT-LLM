@@ -167,17 +167,66 @@ def _merge_frame_rows(
         # Beam replacement row
         if row.replace_from != wc.NO_REPLACE_FROM:
             if prev.replace_from == wc.NO_REPLACE_FROM:
-                new_tokens = list(prev.tokens[: row.replace_from]) + list(row.tokens)
-                new_rf = wc.NO_REPLACE_FROM
-            else:
+                # prev is an incremental delta whose absolute start offset is unknown here;
+                # keep both rows ordered rather than slicing a delta by an absolute index or
+                # clearing replace_from (which would break client-side beam replacement).
+                index_by_key[key] = len(merged)
+                merged.append(row)
+                continue
+            if row.replace_from <= prev.replace_from:
+                # Incoming row completely supersedes prev's replacement slice.
                 new_tokens = list(row.tokens)
-                new_rf = min(prev.replace_from, row.replace_from)
-            new_lp_s = row.lp_sampled
-            new_lp_r = row.lp_rank
-            new_lp_tk = row.lp_topk
+                new_rf = row.replace_from
+                new_lp_s = row.lp_sampled
+                new_lp_r = row.lp_rank
+                new_lp_tk = row.lp_topk
+            else:
+                # Keep prev prefix [0 : keep_prefix] where keep_prefix = row.replace_from - prev.replace_from
+                keep_prefix = row.replace_from - prev.replace_from
+                if keep_prefix > len(prev.tokens):
+                    # Gap between prev's end and row.replace_from -> cannot safely coalesce.
+                    index_by_key[key] = len(merged)
+                    merged.append(row)
+                    continue
+                new_tokens = list(prev.tokens[:keep_prefix]) + list(row.tokens)
+                new_rf = prev.replace_from
+                if prev.lp_sampled is not None or row.lp_sampled is not None:
+                    ps = (
+                        list(prev.lp_sampled[:keep_prefix])
+                        if prev.lp_sampled is not None
+                        else [float("nan")] * keep_prefix
+                    )
+                    rs = (
+                        list(row.lp_sampled)
+                        if row.lp_sampled is not None
+                        else [float("nan")] * len(row.tokens)
+                    )
+                    new_lp_s = ps + rs
+                else:
+                    new_lp_s = None
+                if prev.lp_rank is not None or row.lp_rank is not None:
+                    pr = (
+                        list(prev.lp_rank[:keep_prefix])
+                        if prev.lp_rank is not None
+                        else [0] * keep_prefix
+                    )
+                    rr = list(row.lp_rank) if row.lp_rank is not None else [0] * len(row.tokens)
+                    new_lp_r = pr + rr
+                else:
+                    new_lp_r = None
+                if prev.lp_topk is not None or row.lp_topk is not None:
+                    pt = (
+                        list(prev.lp_topk[:keep_prefix])
+                        if prev.lp_topk is not None
+                        else [[] for _ in range(keep_prefix)]
+                    )
+                    rt = list(row.lp_topk) if row.lp_topk is not None else [[] for _ in row.tokens]
+                    new_lp_tk = pt + rt
+                else:
+                    new_lp_tk = None
         else:
             new_tokens = list(prev.tokens) + list(row.tokens)
-            new_rf = wc.NO_REPLACE_FROM
+            new_rf = prev.replace_from
             # Concatenate logprobs aligned with tokens
             if prev.lp_sampled is not None or row.lp_sampled is not None:
                 ps = (

@@ -46,7 +46,6 @@ from .errors import (
 )
 from .frame_decoder import DecodedPromptLogprobs, DecodedRow, finish_reason_to_str
 from .handoff import signed_handoff_to_disaggregated_params
-from .postproc_pool import create_postproc_pool
 from .request_mapper import MappedRequest, RequestMapper
 from .session import RequestStream, SessionClient
 
@@ -366,6 +365,80 @@ class _SeqDetokenizer:
         )
 
 
+def _concat_streaming_tensors(prev: Any, new_tensor: Any) -> Any:
+    """K14: Concatenate streaming tensor slices along dim=0 into a single tensor."""
+    if prev is None:
+        return new_tensor
+    try:
+        import torch
+
+        if isinstance(prev, torch.Tensor) and isinstance(new_tensor, torch.Tensor):
+            return torch.cat([prev, new_tensor], dim=0)
+    except ImportError:
+        pass
+    try:
+        import numpy as np
+
+        if isinstance(prev, np.ndarray) and isinstance(new_tensor, np.ndarray):
+            return np.concatenate([prev, new_tensor], axis=0)
+    except ImportError:
+        pass
+    from .blobs import TensorData
+
+    if isinstance(prev, TensorData) and isinstance(new_tensor, TensorData):
+        if prev.dtype == new_tensor.dtype and prev.shape[1:] == new_tensor.shape[1:]:
+            new_shape = (prev.shape[0] + new_tensor.shape[0], *prev.shape[1:])
+            return TensorData(prev.dtype, new_shape, prev.raw + new_tensor.raw)
+    if isinstance(prev, list):
+        prev.append(new_tensor)
+        return prev
+    return [prev, new_tensor]
+
+
+def _trim_tensor_tail(tensor: Any, trim_len: int) -> Any:
+    """K14: Drop *trim_len* trailing tokens along dim=0 from a tensor-like object."""
+    if tensor is None or trim_len <= 0:
+        return tensor
+    try:
+        import torch
+
+        if isinstance(tensor, torch.Tensor):
+            if tensor.ndim >= 1 and tensor.shape[0] >= trim_len:
+                return tensor[:-trim_len]
+            return tensor
+    except ImportError:
+        pass
+    try:
+        import numpy as np
+
+        if isinstance(tensor, np.ndarray):
+            if tensor.ndim >= 1 and tensor.shape[0] >= trim_len:
+                return tensor[:-trim_len]
+            return tensor
+    except ImportError:
+        pass
+    from .blobs import TensorData
+
+    if isinstance(tensor, TensorData):
+        if tensor.shape and tensor.shape[0] >= trim_len:
+            info = wire_codec.DTYPE_INFO.get(int(tensor.dtype))
+            if info is not None:
+                row_elems = 1
+                for d in tensor.shape[1:]:
+                    row_elems *= int(d)
+                keep_rows = tensor.shape[0] - trim_len
+                keep_bytes = keep_rows * row_elems * info[2]
+                return TensorData(
+                    tensor.dtype,
+                    (keep_rows, *tensor.shape[1:]),
+                    tensor.raw[:keep_bytes],
+                )
+        return tensor
+    if isinstance(tensor, list) and len(tensor) >= trim_len:
+        return tensor[:-trim_len]
+    return tensor
+
+
 def _trim_stop_sequence(
     output: Any,
     detok: _SeqDetokenizer,
@@ -378,19 +451,29 @@ def _trim_stop_sequence(
 
     Per protocol Q-13: the engine never strips matched stop tokens; it sets finish=STOP_SEQUENCE
     and stop_index into Request.stop.sequences[]. The frontend sets output.stop_reason and trims
-    tokens/logprobs/text when include_stop_str_in_output is False.
+    tokens/logprobs/text/generation_logits when include_stop_str_in_output is False.
     """
     if 0 <= stop_index < len(stop_entries):
         label, seq_tokens = stop_entries[stop_index]
         output.stop_reason = label
         if not include_stop:
             seq_len = len(seq_tokens)
-            # Trim matched suffix token ids and aligned logprobs if present at tail
+            # Trim matched suffix token ids, aligned logprobs, and aligned generation tensors
             if seq_len > 0 and len(output.token_ids) >= seq_len:
                 if tuple(output.token_ids[-seq_len:]) == seq_tokens:
                     del output.token_ids[-seq_len:]
                     if output.logprobs and len(output.logprobs) >= seq_len:
                         del output.logprobs[-seq_len:]
+                    if output.generation_logits is not None:
+                        output.generation_logits = _trim_tensor_tail(
+                            output.generation_logits, seq_len
+                        )
+                    if isinstance(output.additional_generation_outputs, dict):
+                        for k, v in list(output.additional_generation_outputs.items()):
+                            if k != "routed_experts":
+                                output.additional_generation_outputs[k] = _trim_tensor_tail(
+                                    v, seq_len
+                                )
             if isinstance(label, str) and label:
                 # Trim stop string from text (at exact tail or first occurrence)
                 if output.text.endswith(label):
@@ -474,10 +557,12 @@ class ServeEngineRequestOutput:
         request_id: str,
         prompt_token_ids: list[int],
         sampling_params: Any,
-        mapped: MappedRequest,
-        stream: RequestStream,
+        mapped: MappedRequest | None,
+        stream: RequestStream | None,
         disaggregated_params: Any = None,
         _postproc_params: Any = None,
+        streaming: bool | None = None,
+        deferred_submit_coro: Any = None,
     ) -> None:
         self._facade = facade
         self.request_id = request_id
@@ -486,6 +571,8 @@ class ServeEngineRequestOutput:
         self._sampling_params = sampling_params
         self._mapped = mapped
         self._stream = stream
+        self._deferred_submit_coro = deferred_submit_coro
+        self._deferred_submit_task: asyncio.Task[tuple[MappedRequest, RequestStream]] | None = None
         self._disaggregated_params = disaggregated_params
         self.disaggregated_params = disaggregated_params
 
@@ -507,14 +594,19 @@ class ServeEngineRequestOutput:
         best_of_raw = getattr(sampling_params, "best_of", None)
         self._best_of = int(best_of_raw) if best_of_raw is not None else self._n
         self._expected_seqs = self._best_of
-        self._streaming = bool(mapped.request.streaming)
+        if streaming is not None:
+            self._streaming = bool(streaming)
+        elif mapped is not None:
+            self._streaming = bool(mapped.request.streaming)
+        else:
+            self._streaming = False
         self._include_stop = bool(getattr(sampling_params, "include_stop_str_in_output", False))
         self._detokenize = bool(getattr(sampling_params, "detokenize", True))
         self._logprobs_simple = bool(getattr(sampling_params, "logprobs_simple_format", False))
         self._prompt_logprobs_simple = bool(
             getattr(sampling_params, "prompt_logprobs_simple_format", False)
         )
-        self._stop_entries = mapped.stop_sequence_entries
+        self._stop_entries = mapped.stop_sequence_entries if mapped is not None else []
         stop_strs = [lbl for lbl, _ in self._stop_entries if isinstance(lbl, str)]
 
         # Track all engine-side sequences [0 .. best_of-1]; select top n upon completion if best_of > n
@@ -532,8 +624,63 @@ class ServeEngineRequestOutput:
         self._pp_tasks: list[asyncio.Task[Any]] = []
         self._pp_closed = False
         self._postproc_params = _postproc_params
-        if _postproc_params is not None and getattr(facade, "postproc_pool", None) is not None:
+        if self._deferred_submit_coro is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._deferred_submit_task = loop.create_task(
+                    self._deferred_submit_coro, name=f"se-deferred-submit-{self.id}"
+                )
+                self._deferred_submit_coro = None
+            except RuntimeError:
+                pass
+        if (
+            self._stream is not None
+            and _postproc_params is not None
+            and getattr(facade, "postproc_pool", None) is not None
+        ):
             self._init_postproc_pool(_postproc_params)
+
+    async def _ensure_submitted(self) -> None:
+        """K3: Complete any deferred async blob-upload + SessionClient.submit() before reading."""
+        if self._stream is not None:
+            return
+        if self._deferred_submit_task is None and self._deferred_submit_coro is not None:
+            self._deferred_submit_task = asyncio.create_task(
+                self._deferred_submit_coro, name=f"se-deferred-submit-{self.id}"
+            )
+            self._deferred_submit_coro = None
+        if self._deferred_submit_task is None:
+            raise EngineClientError(f"Request {self.id} has neither a stream nor deferred submit")
+        mapped, stream = await self._deferred_submit_task
+        self._mapped = mapped
+        self._stream = stream
+        self.prompt_token_ids = list(mapped.request.prompt_tokens)
+        self._streaming = bool(mapped.request.streaming)
+        self._stop_entries = mapped.stop_sequence_entries
+        self._stop_strs = [lbl for lbl, _ in self._stop_entries if isinstance(lbl, str)]
+        if self._stop_strs:
+            # Refresh detokenizers with finalized stop strings if needed
+            for seq_idx in list(self._detoks):
+                self._detoks[seq_idx] = _SeqDetokenizer(
+                    self._facade.tokenizer,
+                    detokenize=self._detokenize,
+                    skip_special_tokens=bool(
+                        getattr(self._sampling_params, "skip_special_tokens", True)
+                    ),
+                    spaces_between_special_tokens=bool(
+                        getattr(self._sampling_params, "spaces_between_special_tokens", True)
+                    ),
+                    stop_strings=self._stop_strs,
+                    include_stop_str_in_output=self._include_stop,
+                )
+        if self._aborted:
+            stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+        if (
+            self._postproc_params is not None
+            and self._pp_session is None
+            and getattr(self._facade, "postproc_pool", None) is not None
+        ):
+            self._init_postproc_pool(self._postproc_params)
 
     def _init_postproc_pool(self, postproc_params: Any) -> None:
         pool = self._facade.postproc_pool
@@ -580,18 +727,13 @@ class ServeEngineRequestOutput:
                 self._apply_decoded_row(row, mark_finished=False)
                 if row.prompt_logprobs is not None:
                     plp_objs = []
+                    plp_ranks = row.prompt_logprobs.ranks
+                    plp_topk = row.prompt_logprobs.topk
                     for pos_idx, tid in enumerate(row.prompt_logprobs.ids):
                         lp_val = row.prompt_logprobs.sampled[pos_idx]
-                        rk = (
-                            row.prompt_logprobs.rank[pos_idx]
-                            if row.prompt_logprobs.rank is not None
-                            else None
-                        )
-                        topk = (
-                            tuple(row.prompt_logprobs.topk[pos_idx])
-                            if row.prompt_logprobs.topk is not None
-                            else ()
-                        )
+                        rk_raw = plp_ranks[pos_idx] if pos_idx < len(plp_ranks) else 0
+                        rk = int(rk_raw) if rk_raw and int(rk_raw) > 0 else None
+                        topk = tuple(plp_topk[pos_idx]) if pos_idx < len(plp_topk) else ()
                         plp_objs.append(TokenLogprob(int(tid), float(lp_val), rk, topk))
                     self._pp_session.send(PromptInfo(token_logprobs=tuple(plp_objs)))
                 if row.tokens:
@@ -730,7 +872,13 @@ class ServeEngineRequestOutput:
         if self.finished:
             return
         self._aborted = True
-        self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+        if self._deferred_submit_task is not None and not self._deferred_submit_task.done():
+            self._deferred_submit_task.cancel()
+        if self._deferred_submit_coro is not None:
+            self._deferred_submit_coro.close()
+            self._deferred_submit_coro = None
+        if self._stream is not None:
+            self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
 
     def __aiter__(self) -> ServeEngineRequestOutput:
         return self
@@ -752,6 +900,19 @@ class ServeEngineRequestOutput:
     async def __anext__(self) -> ServeEngineRequestOutput:
         if self.finished:
             raise StopAsyncIteration
+        if self._stream is None:
+            try:
+                await self._ensure_submitted()
+            except EngineRequestError as exc:
+                self.error = str(exc)
+                self.finished = True
+                if is_client_fault_error_code(exc.code):
+                    raise ValueError(str(exc)) from exc
+                raise
+            except Exception as exc:
+                self.error = str(exc)
+                self.finished = True
+                raise
         if self._pp_results is not None:
             item = await self._pp_results.get()
             if item is None:
@@ -864,12 +1025,7 @@ class ServeEngineRequestOutput:
             elif kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ENCODER_OUTPUT:
                 self.encoder_output = tensor
             elif kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS:
-                if out.generation_logits is None:
-                    out.generation_logits = tensor
-                elif isinstance(out.generation_logits, list):
-                    out.generation_logits.append(tensor)
-                else:
-                    out.generation_logits = [out.generation_logits, tensor]
+                out.generation_logits = _concat_streaming_tensors(out.generation_logits, tensor)
             elif kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS:
                 if out.additional_generation_outputs is None:
                     out.additional_generation_outputs = {}
@@ -881,14 +1037,9 @@ class ServeEngineRequestOutput:
             elif kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION:
                 if out.additional_generation_outputs is None:
                     out.additional_generation_outputs = {}
-                if name in out.additional_generation_outputs:
-                    prev = out.additional_generation_outputs[name]
-                    if isinstance(prev, list):
-                        prev.append(tensor)
-                    else:
-                        out.additional_generation_outputs[name] = [prev, tensor]
-                else:
-                    out.additional_generation_outputs[name] = tensor
+                out.additional_generation_outputs[name] = _concat_streaming_tensors(
+                    out.additional_generation_outputs.get(name), tensor
+                )
 
         # Disagg CONTEXT_DONE handoff (DA-1 / DA-2)
         if row.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE and row.handoff is not None:
@@ -1197,8 +1348,11 @@ class ServeEngineLLM:
                     tokenizer_dir=pp_tok_dir,
                 )
             except Exception as exc:
-                logger.warning(f"Could not create OpenEngine postproc pool ({exc}); falling back")
-                self.postproc_pool = create_postproc_pool(int(postproc_workers))
+                logger.warning(
+                    f"Could not create OpenEngine postproc pool ({exc}); "
+                    "disabling subprocess postproc pool and using inline detokenization"
+                )
+                self.postproc_pool = None
 
     @classmethod
     def from_llm_args(
@@ -1355,6 +1509,7 @@ class ServeEngineLLM:
             if self._capabilities.capabilities.HasField("model")
             else []
         )
+        negotiated_deliv = set(self._blob_client._allowed_deliveries)
         self._mapper = RequestMapper(
             self._capabilities,
             tokenizer=self.tokenizer,
@@ -1362,6 +1517,8 @@ class ServeEngineLLM:
             extra_eos_token_ids=extra_eos,
             reasoning_parser=reasoning_parser,
             server_role=self._server_role,
+            prefer_shm=(pb.common_pb2.TENSOR_DELIVERY_SHM in negotiated_deliv),
+            allow_cuda_ipc=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC in negotiated_deliv),
         )
 
         # Sync LoRA list if preload supported
@@ -1440,10 +1597,12 @@ class ServeEngineLLM:
             if self._closing:
                 return
             ok = False
+            rpc_ok = False
             reason = "unknown"
             try:
                 assert self._control is not None
                 resp = await self._control.health(timeout=self._control_timeout)
+                rpc_ok = True
                 if resp.state == pb.control_pb2.HEALTH_STATE_DEAD:
                     self._mark_engine_lost("Engine reported HEALTH_STATE_DEAD")
                     return
@@ -1466,6 +1625,19 @@ class ServeEngineLLM:
             if ok:
                 lost_since = None
                 continue
+
+            # K29: During graceful engine draining, Health intentionally reports NOT_SERVING
+            # while inflight requests finish. Do not treat graceful drain as engine-lost unless
+            # the control RPC disconnects or reports HEALTH_STATE_DEAD.
+            if (
+                rpc_ok
+                and self._session is not None
+                and self._session.connected
+                and self._session.draining
+            ):
+                lost_since = None
+                continue
+
             now = time.monotonic()
             if lost_since is None:
                 lost_since = now
@@ -1762,6 +1934,7 @@ class ServeEngineLLM:
                     k: inputs[k]
                     for k in (
                         "multi_modal_data",
+                        "multi_modal_embeddings",
                         "multi_modal_uuids",
                         "mm_item_order",
                         "mm_processor_kwargs",
@@ -1804,7 +1977,16 @@ class ServeEngineLLM:
             prompt_ids, extra = self.input_processor(
                 {"prompt": text} if isinstance(inputs, str) else inputs, sampling_params
             )
-            return [int(t) for t in prompt_ids], None, mm_input
+            if isinstance(extra, Mapping) and extra:
+                mm_input = dict(mm_input) if mm_input is not None else {}
+                for k, v in extra.items():
+                    if v is None:
+                        continue
+                    if k == "multimodal_input" and isinstance(v, Mapping):
+                        mm_input.update(v)
+                    else:
+                        mm_input.setdefault(k, v)
+            return [int(t) for t in prompt_ids], enc_ids, mm_input
 
         if self.tokenizer is not None:
             hf_tok = getattr(self.tokenizer, "tokenizer", None) or self.tokenizer
@@ -1872,8 +2054,8 @@ class ServeEngineLLM:
         max_req_bytes = int(self._session.limits.max_request_bytes) if self._session.limits else 0
 
         # Build the request synchronously if no async blob uploads are needed;
-        # otherwise schedule via an async helper wrapper.
-        coro = self._mapper.map_request(
+        # otherwise defer the async upload + submit onto ServeEngineRequestOutput (K3).
+        map_kwargs = dict(
             handle=handle,
             request_id=req_id,
             prompt_token_ids=prompt_ids,
@@ -1903,6 +2085,7 @@ class ServeEngineLLM:
             validate=True,
             max_request_bytes=max_req_bytes,
         )
+        coro = self._mapper.map_request(**map_kwargs)
         # Step the coroutine once: for all non-upload requests (the common fast path) it
         # completes immediately without awaiting, giving synchronous ValueError validation
         # before OpenAIServer commits HTTP 200 StreamingResponse headers!
@@ -1912,8 +2095,28 @@ class ServeEngineLLM:
             mapped: MappedRequest = done.value
         else:
             coro.close()
-            raise ValueError(
-                "Async blob upload required; use await generate_async_with_uploads() for large multimodal blobs"
+            if self._blob_client is not None:
+                self._blob_client.cleanup_handle_shm(handle)
+
+            async def _deferred_upload_and_submit() -> tuple[MappedRequest, RequestStream]:
+                assert self._session is not None and self._mapper is not None
+                deferred_mapped = await self._mapper.map_request(**map_kwargs)
+                self._dump_request_if_configured(deferred_mapped.request, disaggregated_params)
+                deferred_stream = self._session.submit(deferred_mapped.request, validate=False)
+                self._record_generate_sent(int(deferred_mapped.request.phase))
+                return deferred_mapped, deferred_stream
+
+            return ServeEngineRequestOutput(
+                facade=self,
+                request_id=req_id,
+                prompt_token_ids=list(prompt_ids),
+                sampling_params=sampling_params,
+                mapped=None,
+                stream=None,
+                disaggregated_params=disaggregated_params,
+                _postproc_params=_postproc_params,
+                streaming=streaming,
+                deferred_submit_coro=_deferred_upload_and_submit(),
             )
 
         self._dump_request_if_configured(mapped.request, disaggregated_params)

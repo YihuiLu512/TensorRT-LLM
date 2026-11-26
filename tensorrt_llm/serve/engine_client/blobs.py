@@ -129,6 +129,7 @@ class BlobClient:
         session_id: int = 0,
         timeout: float = 30.0,
         chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+        allowed_deliveries: Sequence[int] | None = None,
     ) -> None:
         self._channel = channel
         self._stub = pb.control_pb2_grpc.BlobServiceStub(channel) if channel is not None else None
@@ -136,9 +137,39 @@ class BlobClient:
         self._timeout = float(timeout)
         self._chunk_bytes = max(1, int(chunk_bytes))
         self._owned_shm: list[Any] = []
+        self._owned_shm_by_handle: dict[int, list[Any]] = {}
+        self._allowed_deliveries: frozenset[int] = (
+            frozenset(int(d) for d in allowed_deliveries)
+            if allowed_deliveries is not None
+            else frozenset(
+                {
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                    pb.common_pb2.TENSOR_DELIVERY_SHM,
+                }
+            )
+        )
+
+    def rebind_channel(self, channel: grpc.aio.Channel | None) -> None:
+        """Update the underlying gRPC channel and stub in place (preserving shared references)."""
+        self._channel = channel
+        self._stub = pb.control_pb2_grpc.BlobServiceStub(channel) if channel is not None else None
 
     def set_session_id(self, session_id: int) -> None:
         self.session_id = int(session_id)
+
+    def set_allowed_deliveries(self, deliveries: Sequence[int]) -> None:
+        """Restrict accepted inbound tensor/payload delivery mechanisms to the negotiated set."""
+        self._allowed_deliveries = frozenset(int(d) for d in deliveries) | {
+            pb.common_pb2.TENSOR_DELIVERY_INLINE
+        }
+
+    def register_owned_shm(self, loc: Any, *, handle: int = 0) -> None:
+        h = int(handle)
+        if h != 0:
+            self._owned_shm_by_handle.setdefault(h, []).append(loc)
+        else:
+            self._owned_shm.append(loc)
 
     def _require_stub(self) -> Any:
         if self._stub is None:
@@ -260,6 +291,7 @@ class BlobClient:
         max_inline_bytes: int = 0,
         prefer_shm: bool = False,
         allow_cuda_ipc: bool = False,
+        handle: int = 0,
     ) -> tuple[Any, Any | None]:
         """Build common_pb2.TensorRef using INLINE, SHM, CUDA_IPC, or UploadBlob.
 
@@ -286,7 +318,7 @@ class BlobClient:
             return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw), None
         if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
             loc = wire_codec.write_shm_bytes(raw)
-            self._owned_shm.append(loc)
+            self.register_owned_shm(loc, handle=handle)
             return pb.common_pb2.TensorRef(dtype=dt, shape=shape, shm=loc), loc
         if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
             loc = await self.upload_blob(raw)
@@ -302,6 +334,8 @@ class BlobClient:
         shape_override: Sequence[int] | None = None,
         unlink_shm: bool = False,
         prefer_torch: bool = True,
+        allow_shm: bool | None = None,
+        allow_cuda_ipc: bool | None = None,
     ) -> Any:
         """Resolve a common_pb2.TensorRef (INLINE / SHM / CUDA_IPC / BLOB_FETCH) into a tensor."""
         loc_kind = ref.WhichOneof("location")
@@ -315,6 +349,15 @@ class BlobClient:
             return decode_tensor_raw(ref.dtype, shape, raw, prefer_torch=prefer_torch)
 
         if loc_kind == "shm":
+            shm_ok = (
+                (pb.common_pb2.TENSOR_DELIVERY_SHM in self._allowed_deliveries)
+                if allow_shm is None
+                else bool(allow_shm)
+            )
+            if not shm_ok:
+                raise EngineProtocolError(
+                    "Received TensorRef with shm location but TENSOR_DELIVERY_SHM was not negotiated"
+                )
             loc = ref.shm
             if byte_offset or byte_length:
                 slice_loc = pb.common_pb2.ShmLocation(
@@ -328,6 +371,16 @@ class BlobClient:
             return decode_tensor_raw(ref.dtype, shape, raw, prefer_torch=prefer_torch)
 
         if loc_kind == "cuda_ipc":
+            ipc_ok = (
+                (pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC in self._allowed_deliveries)
+                if allow_cuda_ipc is None
+                else bool(allow_cuda_ipc)
+            )
+            if not ipc_ok:
+                raise EngineProtocolError(
+                    "Received TensorRef with cuda_ipc location but TENSOR_DELIVERY_CUDA_IPC "
+                    "was not negotiated"
+                )
             return wire_codec.open_cuda_ipc_ref(ref)
 
         if loc_kind == "blob":
@@ -357,9 +410,19 @@ class BlobClient:
         shm: Any | None = None,
         blob: Any | None = None,
         unlink_shm: bool = False,
+        allow_shm: bool | None = None,
     ) -> bytes:
         """Read raw serialized protobuf payload from PromptLogprobs.payload_ref (SHM or Blob)."""
         if shm is not None:
+            shm_ok = (
+                (pb.common_pb2.TENSOR_DELIVERY_SHM in self._allowed_deliveries)
+                if allow_shm is None
+                else bool(allow_shm)
+            )
+            if not shm_ok:
+                raise EngineProtocolError(
+                    "Received payload_ref with shm location but TENSOR_DELIVERY_SHM was not negotiated"
+                )
             return wire_codec.read_shm_bytes(shm, unlink=unlink_shm)
         if blob is not None:
             return await self.fetch_blob(
@@ -370,8 +433,18 @@ class BlobClient:
             )
         raise EngineProtocolError("Neither shm nor blob payload_ref was provided")
 
+    def cleanup_handle_shm(self, handle: int) -> None:
+        """Unlink client-created SHM segments belonging to one completed/aborted request handle."""
+        locs = self._owned_shm_by_handle.pop(int(handle), ())
+        for loc in locs:
+            wire_codec.unlink_shm(loc)
+
     def cleanup_shm(self) -> None:
         """Unlink any client-created SHM segments."""
+        for locs in list(self._owned_shm_by_handle.values()):
+            for loc in locs:
+                wire_codec.unlink_shm(loc)
+        self._owned_shm_by_handle.clear()
         while self._owned_shm:
             loc = self._owned_shm.pop()
             wire_codec.unlink_shm(loc)
