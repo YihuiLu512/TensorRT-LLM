@@ -499,7 +499,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
                     hashes,
                     positions,
                     lengths,
-                    multimodal_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
                     mm_item_run_cu_offsets=cu,
                     mm_run_positions=rpos,
                     mm_run_lengths=rlen,
@@ -509,7 +509,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
                     hashes,
                     positions,
                     lengths,
-                    multimodal_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
                 )
 
         mm_params = MultimodalParams(
