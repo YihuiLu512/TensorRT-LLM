@@ -808,10 +808,12 @@ def test_multimodal_media_and_preprocessed_inline_shm_blob() -> None:
         assert dec_p.mm["items"][0]["hash_i32"] == [1, 2, 3, 4, 5, 6, 7, 8]
         assert dec_p.mm["items"][0]["run_positions"] == [4, 12]
         assert dec_p.mm["model_inputs"]["image.grid_thw"] == [1, 2, 2]
-        assert dec_p.mm["model_inputs"]["image.pixel_values"].to_list() == [
+        assert dec_p.mm["model_inputs"]["image.pixel_values"].reshape(-1).tolist() == [
             float(i) for i in range(8)
         ]
-        assert dec_p.mm["embeddings"][0]["tensor"].to_list() == [float(i) * 0.5 for i in range(12)]
+        assert dec_p.mm["embeddings"][0]["tensor"].reshape(-1).tolist() == [
+            float(i) * 0.5 for i in range(12)
+        ]
         assert dec_p.mm["item_metadata"]["item_refs"] == [("image", 0)]
         assert dec_p.mm["item_metadata"]["partitions"][0]["item_lengths"] == [2]
 
@@ -895,9 +897,9 @@ def test_disagg_context_first_and_gen_first_full_handoff_roundtrip() -> None:
     assert r.remote_tail_start == 3
     assert r.ctx_usage["prompt_tokens"] == 4
     assert r.ctx_usage["prompt_tokens_details"]["cached_tokens"] == 2
-    assert r.first_gen_logits[0].to_list() == pytest.approx([0.1, 0.2, 0.3, 0.4])
-    assert r.mrope_position_ids.to_list() == [0, 1, 0, 1, 0, 1]
-    assert r.mrope_position_deltas.to_list() == [-2]
+    assert r.first_gen_logits[0].reshape(-1).tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    assert r.mrope_position_ids.reshape(-1).tolist() == [0, 1, 0, 1, 0, 1]
+    assert r.mrope_position_deltas.reshape(-1).tolist() == [-2]
     assert 44 in r.first_gen_log_probs[0]
 
     # 3. Forward SignedHandoff verbatim into GENERATION_ONLY request
@@ -1117,11 +1119,13 @@ def test_step_frame_beam_replace_stop_index_logprobs_prompt_logprobs_perf_spec_t
     assert r0.request_perf_metrics["kv_blocks"]["reused"] == 2
     assert r0.time_breakdown_metrics["ctx_gpu_forward_ms"] == pytest.approx(1.2)
     assert r0.time_breakdown_metrics["steps"][0]["iter"] == 11
-    assert r0.context_logits.to_list() == [float(i) for i in range(12)]
-    assert r0.generation_logits.to_list() == pytest.approx([float(i) * 0.25 for i in range(8)])
-    assert r0.encoder_output.to_list() == [1.0, 2.0, 3.0, 4.0]
-    assert r0.routed_experts.to_list() == [0, 3, -1, 1]
-    assert r0.additional_context_outputs["ctx_feat"].to_list() == [9.0, 8.0]
+    assert r0.context_logits.reshape(-1).tolist() == [float(i) for i in range(12)]
+    assert r0.generation_logits.reshape(-1).tolist() == pytest.approx(
+        [float(i) * 0.25 for i in range(8)]
+    )
+    assert r0.encoder_output.reshape(-1).tolist() == [1.0, 2.0, 3.0, 4.0]
+    assert r0.routed_experts.reshape(-1).tolist() == [0, 3, -1, 1]
+    assert r0.additional_context_outputs["ctx_feat"].reshape(-1).tolist() == [9.0, 8.0]
     assert r0.expanded_prompt_tokens == [1, 2, 3, 4]
     assert r0.max_tokens_clamped is True
     assert r0.streaming_tensor_ranges[0][2] == (0, 2)
@@ -1597,7 +1601,7 @@ def test_materialize_embedding_bias_and_session_notices_and_streaming_append_mer
     # 1. Sparse logit_bias -> dense embedding_bias materialization roundtrip
     bias_tensor = materialize_embedding_bias([(1, 1.5), (3, -2.25)], vocab_size=5)
     assert bias_tensor.shape == (5,)
-    assert bias_tensor.to_list() == pytest.approx([0.0, 1.5, 0.0, -2.25, 0.0])
+    assert bias_tensor.reshape(-1).tolist() == pytest.approx([0.0, 1.5, 0.0, -2.25, 0.0])
 
     # 2. SessionNotice barrier (DRAINING rejects new submits; ENGINE_DEAD rejects new submits)
     #    and streaming append-only OutputTensor token_range coalescing under backlog merge

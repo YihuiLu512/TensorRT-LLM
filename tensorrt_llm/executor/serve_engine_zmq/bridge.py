@@ -182,12 +182,12 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     if bw is not None and bw > 1:
         sp_kwargs["use_beam_search"] = True
         sp_kwargs["best_of"] = bw
-        if nseq is not None:
-            sp_kwargs["n"] = nseq
-        else:
-            sp_kwargs["n"] = s.get("num_return_beams") or bw
-    elif nseq is not None and "best_of" not in sp_kwargs:
+        sp_kwargs["n"] = s.get("num_return_beams") or bw
+    elif nseq is not None:
+        sp_kwargs["n"] = nseq
         sp_kwargs["best_of"] = nseq
+    else:
+        sp_kwargs.pop("best_of", None)
 
     if s.get("beam_width_array"):
         sp_kwargs["beam_width_array"] = list(s["beam_width_array"])
@@ -208,15 +208,21 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     if st.get("ignore_eos"):
         sp_kwargs["ignore_eos"] = True
     if st.get("sequences"):
-        sp_kwargs["stop_token_ids"] = [
-            seq[0] if len(seq) == 1 else list(seq) for seq in st["sequences"]
-        ]
-        sp_kwargs["_stop_words_list"] = [list(seq) for seq in st["sequences"]]
+        single_ids = [seq[0] for seq in st["sequences"] if len(seq) == 1]
+        multi_seqs = [list(seq) for seq in st["sequences"] if len(seq) > 1]
+        if single_ids:
+            sp_kwargs["stop_token_ids"] = single_ids
+        if multi_seqs:
+            sp_kwargs["stop"] = [""] * len(multi_seqs)
+            sp_kwargs["_stop_word_ids"] = multi_seqs
     if st.get("bad_sequences"):
-        sp_kwargs["bad_token_ids"] = [
-            seq[0] if len(seq) == 1 else list(seq) for seq in st["bad_sequences"]
-        ]
-        sp_kwargs["_bad_words_list"] = [list(seq) for seq in st["bad_sequences"]]
+        single_bad = [seq[0] for seq in st["bad_sequences"] if len(seq) == 1]
+        multi_bad = [list(seq) for seq in st["bad_sequences"] if len(seq) > 1]
+        if single_bad:
+            sp_kwargs["bad_token_ids"] = single_bad
+        if multi_bad:
+            sp_kwargs["bad"] = [""] * len(multi_bad)
+            sp_kwargs["_bad_word_ids"] = multi_bad
 
     # Output options
     if out.get("logprobs") is not None:
@@ -257,8 +263,8 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     # Detokenize stays on frontend; worker only deals with token ids
     sp_kwargs.setdefault("detokenize", False)
     extra_logit_bias = sp_kwargs.pop("_serve_engine_logit_bias", None)
-    stop_words_list = sp_kwargs.pop("_stop_words_list", None)
-    bad_words_list = sp_kwargs.pop("_bad_words_list", None)
+    stop_word_ids = sp_kwargs.pop("_stop_word_ids", None)
+    bad_word_ids = sp_kwargs.pop("_bad_word_ids", None)
 
     # Filter kwargs to accepted SamplingParams fields safely
     import dataclasses as _dc
@@ -266,10 +272,10 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
     valid_fields = {f.name for f in _dc.fields(SamplingParams)}
     filtered = {k: v for k, v in sp_kwargs.items() if k in valid_fields}
     sp = SamplingParams(**filtered)
-    if stop_words_list:
-        sp._stop_words_list = stop_words_list
-    if bad_words_list:
-        sp._bad_words_list = bad_words_list
+    if stop_word_ids:
+        sp._stop_word_ids = stop_word_ids
+    if bad_word_ids:
+        sp._bad_word_ids = bad_word_ids
     if extra_logit_bias:
         setattr(sp, "_serve_engine_logit_bias", extra_logit_bias)
 
@@ -414,30 +420,120 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
         except Exception:
             pass
 
-    # Multimodal
+    # Multimodal: unflatten dotted model_inputs back into nested multimodal_data
+    # and reconstruct MultimodalInput + MultimodalItemMetadata for native PyExecutor.
     mm_params = None
     if dreq.mm:
-        try:
-            from tensorrt_llm.inputs.multimodal import MultimodalParams
+        from tensorrt_llm.inputs.multimodal import (
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+            MultimodalInput,
+            MultimodalItemMetadata,
+            MultimodalItemPartition,
+            MultimodalParams,
+        )
 
-            mm_data = dreq.mm.get("model_inputs") or {}
-            mm_params = MultimodalParams(multimodal_data=mm_data)
-        except Exception:
-            pass
+        flat_inputs = dreq.mm.get("model_inputs") or {}
+        nested_mm: dict[str, Any] = {}
+        list_buckets: dict[str, dict[int, Any]] = {}
+        for k, v in flat_inputs.items():
+            if k.startswith("__str__:"):
+                real_k = k[len("__str__:") :]
+                if hasattr(v, "data"):
+                    v = bytes(v.data).decode("utf-8")
+                elif hasattr(v, "cpu"):
+                    v = bytes(v.detach().cpu().tolist()).decode("utf-8")
+                elif isinstance(v, (bytes, bytearray)):
+                    v = bytes(v).decode("utf-8")
+                k = real_k
+            if ".__list__." in k:
+                base_k, idx_s = k.rsplit(".__list__.", 1)
+                list_buckets.setdefault(base_k, {})[int(idx_s)] = v
+                continue
+            parts = k.split(".")
+            cur = nested_mm
+            for p in parts[:-1]:
+                cur = cur.setdefault(p, {})
+            cur[parts[-1]] = v
+        for base_k, idx_map in list_buckets.items():
+            ordered = [idx_map[i] for i in sorted(idx_map)]
+            parts = base_k.split(".")
+            cur = nested_mm
+            for p in parts[:-1]:
+                cur = cur.setdefault(p, {})
+            cur[parts[-1]] = ordered
 
-    gen_req = GenerationRequest(
-        prompt_token_ids=list(dreq.prompt_tokens),
-        sampling_params=sp,
-        query_token_ids=list(dreq.encoder_input_tokens) if dreq.encoder_input_tokens else None,
-        lora_request=lora_req,
-        streaming=bool(dreq.streaming),
-        kv_cache_retention_config=kv_retention,
-        disaggregated_params=disagg_params,
-        cache_salt=cache_salt,
-        scheduling_params=sched_params,
-        multimodal_params=mm_params,
-        priority=priority,
-    )
+        im_dict = dreq.mm.get("item_metadata")
+        if im_dict:
+            partitions_map: dict[str, dict[str, MultimodalItemPartition]] = {}
+            for p in im_dict.get("partitions") or ():
+                partitions_map.setdefault(p["modality"], {})[p["field"]] = MultimodalItemPartition(
+                    item_axis=p.get("item_axis"),
+                    item_lengths=(
+                        tuple(p["item_lengths"]) if p.get("item_lengths") is not None else None
+                    ),
+                )
+            nested_mm[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                item_refs=im_dict.get("item_refs") or (),
+                encoder_token_lengths=im_dict.get("encoder_token_lengths"),
+                output_embedding_lengths=im_dict.get("output_embedding_lengths"),
+                input_partitions=partitions_map,
+            )
+
+        mm_input_obj = None
+        items = dreq.mm.get("items") or []
+        if items:
+            hashes = [it["hash_i32"] for it in items]
+            positions = [int(it["position"]) for it in items]
+            lengths = [int(it["length"]) for it in items]
+            uuids = [it.get("uuid") for it in items]
+            has_runs = any(it.get("run_positions") for it in items)
+            if has_runs:
+                cu = [0]
+                rpos: list[int] = []
+                rlen: list[int] = []
+                for it in items:
+                    rpos.extend(int(x) for x in it.get("run_positions") or ())
+                    rlen.extend(int(x) for x in it.get("run_lengths") or ())
+                    cu.append(len(rpos))
+                mm_input_obj = MultimodalInput.from_components(
+                    hashes,
+                    positions,
+                    lengths,
+                    multimodal_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_item_run_cu_offsets=cu,
+                    mm_run_positions=rpos,
+                    mm_run_lengths=rlen,
+                )
+            else:
+                mm_input_obj = MultimodalInput.from_components(
+                    hashes,
+                    positions,
+                    lengths,
+                    multimodal_uuids=uuids if any(u is not None for u in uuids) else None,
+                )
+
+        mm_params = MultimodalParams(
+            multimodal_input=mm_input_obj,
+            multimodal_data=nested_mm,
+        )
+
+    req_kwargs: dict[str, Any] = {
+        "prompt_token_ids": list(dreq.prompt_tokens),
+        "sampling_params": sp,
+        "encoder_input_token_ids": (
+            list(dreq.encoder_input_tokens) if dreq.encoder_input_tokens else None
+        ),
+        "lora_request": lora_req,
+        "streaming": bool(dreq.streaming),
+        "kv_cache_retention_config": kv_retention,
+        "disaggregated_params": disagg_params,
+        "cache_salt": cache_salt,
+        "scheduling_params": sched_params,
+        "multimodal_params": mm_params,
+    }
+    if priority is not None:
+        req_kwargs["priority"] = priority
+    gen_req = GenerationRequest(**req_kwargs)
     gen_req.set_id(int(dreq.handle))
     if kv_hints is not None:
         gen_req.kv_hints = kv_hints

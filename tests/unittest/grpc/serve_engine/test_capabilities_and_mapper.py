@@ -114,7 +114,9 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
 
     # CAP-04
     assert caps.beam.max_beam_width == 4
-    assert list(caps.beam.beam_width.values) == [4]
+    assert caps.beam.beam_width.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    assert caps.beam.beam_width.min_value == 1
+    assert caps.beam.beam_width.max_value == 4
     assert caps.beam.width_array is True
 
     # CAP-05

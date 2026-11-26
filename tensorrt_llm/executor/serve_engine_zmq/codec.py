@@ -88,6 +88,14 @@ class RawTensor:
             return []
         return list(struct.unpack(f"<{count}{ch}", self.data))
 
+    def tolist(self) -> list[Any]:
+        """Alias matching torch.Tensor.tolist() / numpy.ndarray.tolist()."""
+        return self.to_list()
+
+    def reshape(self, *shape: int) -> "RawTensor":
+        """Minimal reshape returning self (flat tolist() already returns 1D list)."""
+        return self
+
     def __len__(self) -> int:
         return self.shape[0] if self.shape else 0
 
@@ -1531,6 +1539,18 @@ def _encode_multimodal(
             )
 
     # Model inputs (REQ-15) & ItemMetadata (REQ-17)
+    def _is_shared_tensor_dict(obj: Any) -> bool:
+        if not isinstance(obj, Mapping) or "method_key" not in obj:
+            return False
+        return ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj)) or (
+            "local_token" in obj and "producer_pid" in obj
+        )
+
+    def _resolve_shared_tensor_dict(obj: Mapping[str, Any]) -> Any:
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        return SharedTensorContainer.from_dict(dict(obj)).get_local_view()
+
     def _flatten_model_inputs(prefix: str, obj: Any) -> None:
         if isinstance(obj, Mapping):
             for k, v in obj.items():
@@ -1538,7 +1558,9 @@ def _encode_multimodal(
                     _encode_item_metadata(v, msg.item_metadata)
                     continue
                 path = f"{prefix}.{k}" if prefix else str(k)
-                if isinstance(v, Mapping):
+                if _is_shared_tensor_dict(v):
+                    _append_model_input(path, _resolve_shared_tensor_dict(v))
+                elif isinstance(v, Mapping):
                     _flatten_model_inputs(path, v)
                 else:
                     _append_model_input(path, v)
@@ -1546,6 +1568,8 @@ def _encode_multimodal(
     def _append_model_input(path: str, val: Any) -> None:
         if val is None:
             return
+        if _is_shared_tensor_dict(val):
+            val = _resolve_shared_tensor_dict(val)
         if isinstance(val, (RawTensor, pb.common_pb2.TensorRef)) or hasattr(val, "shape"):
             ref = encode_tensor_ref(
                 val,
@@ -1556,8 +1580,38 @@ def _encode_multimodal(
                 handle=handle,
             )
             msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, tensor=ref))
+        elif isinstance(val, bool):
+            msg.model_inputs.append(
+                pb.request_pb2.ModelInput(
+                    path=path, i64_list=pb.common_pb2.I64List(values=[1 if val else 0])
+                )
+            )
+        elif isinstance(val, int):
+            msg.model_inputs.append(
+                pb.request_pb2.ModelInput(
+                    path=path, i64_list=pb.common_pb2.I64List(values=[int(val)])
+                )
+            )
+        elif isinstance(val, float):
+            msg.model_inputs.append(
+                pb.request_pb2.ModelInput(
+                    path=path, f64_list=pb.common_pb2.F64List(values=[float(val)])
+                )
+            )
+        elif isinstance(val, str):
+            raw_s = val.encode("utf-8")
+            ref = pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_U8,
+                shape=[len(raw_s)],
+                inline_bytes=raw_s,
+            )
+            msg.model_inputs.append(pb.request_pb2.ModelInput(path=f"__str__:{path}", tensor=ref))
         elif isinstance(val, (list, tuple)):
-            if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
+            if len(val) == 0:
+                msg.model_inputs.append(
+                    pb.request_pb2.ModelInput(path=path, i64_list=pb.common_pb2.I64List(values=[]))
+                )
+            elif all(isinstance(x, int) and not isinstance(x, bool) for x in val):
                 msg.model_inputs.append(
                     pb.request_pb2.ModelInput(
                         path=path, i64_list=pb.common_pb2.I64List(values=[int(x) for x in val])
@@ -1569,6 +1623,14 @@ def _encode_multimodal(
                         path=path, f64_list=pb.common_pb2.F64List(values=[float(x) for x in val])
                     )
                 )
+            elif all(
+                isinstance(x, (RawTensor, pb.common_pb2.TensorRef))
+                or hasattr(x, "shape")
+                or _is_shared_tensor_dict(x)
+                for x in val
+            ):
+                for idx_i, elem in enumerate(val):
+                    _append_model_input(f"{path}.__list__.{idx_i}", elem)
             else:
                 raise TypeError(f"Unsupported model_input list at {path!r}: {val!r}")
         else:

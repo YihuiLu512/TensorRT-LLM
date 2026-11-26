@@ -507,15 +507,28 @@ class RequestMapper:
         if biases:
             proto.logit_bias.extend(biases)
 
-        # Logprobs mode
+        # Logprobs mode: only emit when logprobs or prompt_logprobs are actually requested,
+        # and respect engine CAP-06 modes (omit default RAW if engine only declares PROCESSED
+        # and caller did not explicitly request logprobs_mode).
+        lp_requested = (
+            getattr(sp, "logprobs", None) is not None
+            or getattr(sp, "prompt_logprobs", None) is not None
+        )
         lp_mode = getattr(sp, "logprobs_mode", None)
-        if lp_mode is not None:
+        if lp_requested and lp_mode is not None:
             mode_str = str(getattr(lp_mode, "value", lp_mode)).lower()
             proto_mode = _LOGPROBS_MODE_TO_PROTO.get(
                 mode_str, pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED
             )
             if proto_mode != pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED:
-                proto.logprobs_mode = proto_mode
+                cap_modes = (
+                    list(self._caps.capabilities.logprobs.modes)
+                    if self._caps.capabilities.HasField("logprobs")
+                    else []
+                )
+                explicit_lp_mode = provided is not None and "logprobs_mode" in provided
+                if not cap_modes or proto_mode in cap_modes or explicit_lp_mode:
+                    proto.logprobs_mode = proto_mode
 
     def _fill_stop(
         self,
@@ -796,7 +809,7 @@ class RequestMapper:
                 sched.attention_dp_rank = int(dp_rank)
                 any_set = True
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
-            if dp_relax is not None:
+            if dp_relax is False or (dp_relax is not None and dp_rank is not None):
                 sched.attention_dp_relax = bool(dp_relax)
                 any_set = True
             hierarchy = getattr(scheduling_params, "agent_hierarchy", None)

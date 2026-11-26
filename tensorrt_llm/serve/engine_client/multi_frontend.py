@@ -414,7 +414,7 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
 
 
 def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_uds: str) -> None:
-    from tensorrt_llm.serve._frontend_processes import _signal_frontend_ready
+    from tensorrt_llm.serve._frontend_processes import MultiFrontendMode, _signal_frontend_ready
     from tensorrt_llm.serve.multi_frontend import MultiFrontendServing
 
     raw_id = os.environ.get(_FRONTEND_ID_ENV)
@@ -445,7 +445,9 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
                 gc.disable()
             try:
                 await facade.start(subscribe_kv_events=False)
-                _signal_frontend_ready()
+                _signal_frontend_ready(
+                    MultiFrontendMode(num_frontends=num_frontends, is_attached_frontend=True)
+                )
                 await _serve_with_sigterm(server, config, [sock], sigterm)
             finally:
                 sigterm.stop_cancelling()

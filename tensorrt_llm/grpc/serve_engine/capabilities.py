@@ -701,10 +701,19 @@ class CapabilitiesBuilder:
         beam_enabled = max_beam_width > 1
         cap_beam = pb.capabilities_pb2.BeamCapabilities(
             max_beam_width=max_beam_width,
-            beam_width=_make_u32_domain(
-                PK.PARAM_DOMAIN_KIND_VALUES,
-                values=(max_beam_width,),
-                default_value=max_beam_width,
+            beam_width=(
+                _make_u32_domain(
+                    PK.PARAM_DOMAIN_KIND_RANGE,
+                    min_value=1,
+                    max_value=max_beam_width,
+                    default_value=1,
+                )
+                if beam_enabled
+                else _make_u32_domain(
+                    PK.PARAM_DOMAIN_KIND_VALUES,
+                    values=(1,),
+                    default_value=1,
+                )
             ),
             width_array=beam_enabled,
             length_penalty=(

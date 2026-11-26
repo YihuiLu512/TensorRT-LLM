@@ -141,7 +141,65 @@ def _submit_retry_scope_for_phase(phase: int) -> int:
     return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
 
 
-def _build_engine_inputs(mapped: MappedRequest) -> Any:
+async def _decode_media_items_for_llm(
+    mm: Any,
+    llm: Any,
+) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[dict[str, Any]]]:
+    """Fetch and decode MEDIA-mode MediaItems into PIL/tensor/audio objects for TRT-LLM."""
+    from tensorrt_llm.inputs.media_io import AudioMediaIO, ImageMediaIO, VideoMediaIO
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+
+    input_processor = getattr(llm, "input_processor", None)
+    prefs = (
+        (input_processor.get_preferred_media_io_kwargs() or {})
+        if isinstance(input_processor, BaseMultimodalInputProcessor)
+        else {}
+    )
+    io_overrides = mm.io_options or {}
+    media_ios: dict[str, Any] = {}
+
+    def _get_io(mod: str) -> Any:
+        if mod not in media_ios:
+            cls_map = {"image": ImageMediaIO, "video": VideoMediaIO, "audio": AudioMediaIO}
+            io_cls = cls_map.get(mod)
+            if io_cls is None:
+                raise ValueError(f"Unsupported modality for decoding: {mod!r}")
+            mod_ovr = {
+                k.split(".", 1)[1]: v for k, v in io_overrides.items() if k.startswith(f"{mod}.")
+            }
+            media_ios[mod] = io_cls.create(prefs.get(mod), mod_ovr or None)
+        return media_ios[mod]
+
+    mm_data: dict[str, list[Any]] = {}
+    mm_uuids: dict[str, list[Any]] = {}
+    item_order: list[dict[str, Any]] = []
+    for item in mm.media_items:
+        mod = item["modality"]
+        src_kind = item.get("source_kind")
+        src = item["source"]
+        if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
+            decoded = await _get_io(mod).async_load_bytes(bytes(src))
+        elif src_kind == "url" and isinstance(src, str):
+            if src.startswith("data:"):
+                decoded = await _get_io(mod).async_load_base64(src)
+            else:
+                decoded = await _get_io(mod).async_load_url(src)
+        else:
+            decoded = src
+        mod_list = mm_data.setdefault(mod, [])
+        idx_in_mod = len(mod_list)
+        mod_list.append(decoded)
+        mm_uuids.setdefault(mod, []).append(item.get("uuid"))
+        item_order.append({"modality": mod, "index": idx_in_mod})
+    return mm_data, mm_uuids, item_order
+
+
+def _build_engine_inputs(
+    mapped: MappedRequest,
+    *,
+    decoded_media: tuple[dict[str, list[Any]], dict[str, list[Any]], list[dict[str, Any]]]
+    | None = None,
+) -> Any:
     """Build the ``TokensPrompt`` dict for ``llm.generate_async``."""
     d: dict[str, Any] = {"prompt_token_ids": list(mapped.prompt_tokens)}
     if mapped.encoder_input_tokens is not None:
@@ -152,7 +210,13 @@ def _build_engine_inputs(mapped: MappedRequest) -> Any:
         # while also carrying multimodal_input for custom engines.
         mm_data: dict[str, Any] = {}
         mm_uuids: dict[str, list[Any]] = {}
-        if mm.media_items:
+        if decoded_media is not None:
+            dec_data, dec_uuids, item_order = decoded_media
+            mm_data.update(dec_data)
+            mm_uuids.update(dec_uuids)
+            if item_order:
+                d["mm_item_order"] = item_order
+        elif mm.media_items:
             for item in mm.media_items:
                 mod = item["modality"]
                 mm_data.setdefault(mod, []).append(item["source"])
@@ -171,7 +235,8 @@ def _build_engine_inputs(mapped: MappedRequest) -> Any:
             d["multi_modal_uuids"] = mm_uuids
         if mm.processor_options:
             d["mm_processor_kwargs"] = dict(mm.processor_options)
-        d["multimodal_input"] = mm
+        if decoded_media is None:
+            d["multimodal_input"] = mm
     return d
 
 
@@ -638,9 +703,30 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         if req_state.task is not None and not req_state.task.done():
             req_state.task.cancel()
 
-    def _submit_to_engine(self, mapped: MappedRequest) -> Any:
+    async def _submit_to_engine_async(self, mapped: MappedRequest) -> Any:
+        """Decode raw media items when running against a real multimodal TRT-LLM engine, then submit."""
+        decoded_media = None
+        mm = mapped.multimodal_input
+        if (
+            mm is not None
+            and mm.media_items
+            and getattr(self._llm, "input_processor", None) is not None
+        ):
+            from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+
+            if isinstance(self._llm.input_processor, BaseMultimodalInputProcessor):
+                decoded_media = await _decode_media_items_for_llm(mm, self._llm)
+        return self._submit_to_engine(mapped, decoded_media=decoded_media)
+
+    def _submit_to_engine(
+        self,
+        mapped: MappedRequest,
+        *,
+        decoded_media: tuple[dict[str, list[Any]], dict[str, list[Any]], list[dict[str, Any]]]
+        | None = None,
+    ) -> Any:
         """Invoke ``llm.generate_async`` adapting to real TRT-LLM or FakeLLM signatures."""
-        inputs = _build_engine_inputs(mapped)
+        inputs = _build_engine_inputs(mapped, decoded_media=decoded_media)
         kwargs: dict[str, Any] = {
             "sampling_params": mapped.sampling_params,
             "streaming": True,  # Server drives streaming vs non-streaming row emission.
@@ -1505,7 +1591,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
             if req_state.disagg_request_id is not None:
                 self._active_disagg_ids.discard(req_state.disagg_request_id)
 
-    def _handle_submit_batch(self, sess: _SessionState, batch: Any) -> None:
+    async def _handle_submit_batch(self, sess: _SessionState, batch: Any) -> None:
         if batch.consumed_frame_seq:
             sess.advance_progress(int(batch.consumed_frame_seq))
         sess.batch_seq += 1
@@ -1699,7 +1785,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
 
             sess.inflight[mapped.handle] = req_state
             try:
-                req_state.engine_handle = self._submit_to_engine(mapped)
+                req_state.engine_handle = await self._submit_to_engine_async(mapped)
             except Exception as exc:
                 # Post-ack failure -> synthesize ERROR terminal row (never drops Ack invariant).
                 del sess.inflight[mapped.handle]
@@ -1888,7 +1974,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                             )
                             sess.outbox_event.set()
                             return
-                        self._handle_submit_batch(sess, sb)
+                        await self._handle_submit_batch(sess, sb)
                     elif kind == "cancel_batch":
                         self._handle_cancel_batch(sess, msg.cancel_batch)
                     elif kind == "progress":

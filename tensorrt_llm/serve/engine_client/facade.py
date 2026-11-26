@@ -1205,6 +1205,21 @@ class ServeEngineLLM:
 
     # --- Tokenization / Preprocessing -----------------------------------------
 
+    def media_references(
+        self, messages: Any, media_io_kwargs: Any = None
+    ) -> dict[str, list[str]] | None:
+        """Return chat media URL/data-URI references for engine-side fetch/decode (CAP-12 MEDIA)."""
+        caps = self._capabilities.capabilities
+        if not (
+            caps.HasField("mm")
+            and pb.request_pb2.MULTIMODAL_MODE_MEDIA in caps.mm.modes
+            and caps.mm.modalities
+        ):
+            return None
+        from tensorrt_llm.serve.openengine_poc import media as _oe_media
+
+        return _oe_media.chat_media_references(messages)
+
     def _extract_prompt_tokens(
         self, inputs: Any, sampling_params: Any
     ) -> tuple[list[int], list[int] | None, dict[str, Any] | None]:
@@ -1245,7 +1260,21 @@ class ServeEngineLLM:
         else:
             raise ValueError(f"Unsupported inputs type: {type(inputs).__name__}")
 
-        if self.input_processor is not None:
+        # When raw media references (URL / data URI / bytes) are attached, the engine
+        # performs media decoding & placeholder expansion (REQ-12 MEDIA mode); tokenize
+        # the prompt text directly without running the local multimodal input processor.
+        has_raw_media = False
+        if mm_input is not None:
+            if mm_input.get("media"):
+                has_raw_media = True
+            elif mm_input.get("multi_modal_data"):
+                for _items in mm_input["multi_modal_data"].values():
+                    if isinstance(_items, Sequence) and not isinstance(_items, (str, bytes)):
+                        if any(isinstance(x, (str, bytes, bytearray, memoryview)) for x in _items):
+                            has_raw_media = True
+                            break
+
+        if not has_raw_media and self.input_processor is not None:
             prompt_ids, extra = self.input_processor(
                 {"prompt": text} if isinstance(inputs, str) else inputs, sampling_params
             )
@@ -1578,6 +1607,25 @@ def adapt_server(server: Any, facade: ServeEngineLLM) -> None:
         return create_error_response(message, err_type, status_code)
 
     server.create_error_response = create_status_error_response
+
+    # Allow OpenAIServer internal disagg validation to consult engine CAP-15 when frontend
+    # was launched with --engine-endpoint without duplicating cache_transceiver_config YAML.
+    if hasattr(server, "_has_cache_transceiver_config"):
+        orig_has_ct = server._has_cache_transceiver_config
+
+        def _has_cache_transceiver_or_engine_disagg() -> bool:
+            if orig_has_ct():
+                return True
+            caps = facade.capabilities.capabilities
+            if caps.HasField("disagg") and (
+                bool(caps.disagg.transfer_backend)
+                or pb.common_pb2.PHASE_CONTEXT_ONLY in caps.disagg.phases
+                or pb.common_pb2.PHASE_GENERATION_ONLY in caps.disagg.phases
+            ):
+                return True
+            return False
+
+        server._has_cache_transceiver_config = _has_cache_transceiver_or_engine_disagg
 
     # Refuse signed disagg handoff when this frontend has no internal_request_auth_key (DA-2).
     if hasattr(server, "_validate_internal_disagg_request"):
