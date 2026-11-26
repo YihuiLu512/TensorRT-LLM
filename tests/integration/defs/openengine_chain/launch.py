@@ -119,6 +119,18 @@ def resolve_chain() -> str:
     return value
 
 
+def resolve_protocol() -> str:
+    """Return ``"openengine"`` (default) or ``"serve_engine"`` from ``TRTLLM_TEST_CHAIN_PROTOCOL``."""
+    value = os.environ.get(cv.ENV_PROTOCOL, "")
+    if value == "":
+        return cv.PROTOCOL_OPENENGINE
+    if value not in cv.PROTOCOLS:
+        raise ChainError(
+            f"{cv.ENV_PROTOCOL}={value!r}; expected unset, {' or '.join(repr(p) for p in cv.PROTOCOLS)}"
+        )
+    return value
+
+
 def require_plugin() -> None:
     """Refuse to run a chain without the plugin that proves each test went through it."""
     if cv.PLUGIN_MODULE not in sys.modules:
@@ -177,7 +189,9 @@ def _serve_source() -> str:
 
 
 def frontend_supports_ready_timeout() -> bool:
-    """Whether the installed ``trtllm-serve`` declares ``--openengine-ready-timeout``."""
+    """Whether the installed ``trtllm-serve`` declares the frontend ready-timeout option."""
+    if resolve_protocol() == cv.PROTOCOL_SERVE_ENGINE:
+        return '"--engine-ready-timeout"' in _serve_source()
     return '"--openengine-ready-timeout"' in _serve_source()
 
 
@@ -951,7 +965,7 @@ def expected_capacity(args: Sequence[str]) -> dict[str, int]:
 def read_engine_capacity(
     endpoint: str, timeout: float = CAPACITY_READ_TIMEOUT_S, interval: float = 1.0
 ) -> dict[str, int]:
-    """What an engine's GetServerInfo reports of the settings :func:`expected_capacity` reads.
+    """What an engine's GetServerInfo / GetInfo reports of the settings :func:`expected_capacity` reads.
 
     The engine answers UNAVAILABLE while its node discovery or its per-rank
     KV capacity is not ready yet; that answer is retried for ``timeout``
@@ -960,9 +974,32 @@ def read_engine_capacity(
     """
     import grpc
 
-    from tensorrt_llm.grpc.openengine.bindings import server_pb2
-
     from .proof import _RPC_TIMEOUT_S, _control_stub
+
+    protocol = resolve_protocol()
+    if protocol == cv.PROTOCOL_SERVE_ENGINE:
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        deadline = time.monotonic() + timeout
+        channel = grpc.insecure_channel(endpoint)
+        stub = se_pb.control_pb2_grpc.ControlServiceStub(channel)
+        with channel:
+            while True:
+                try:
+                    info = stub.GetInfo(se_pb.control_pb2.GetInfoRequest(), timeout=_RPC_TIMEOUT_S)
+                    break
+                except grpc.RpcError as error:
+                    if error.code() != grpc.StatusCode.UNAVAILABLE or time.monotonic() >= deadline:
+                        raise
+                time.sleep(interval)
+        reported: dict[str, int] = {}
+        if info.capabilities.model.max_batch_size:
+            reported["max_batch_size"] = int(info.capabilities.model.max_batch_size)
+        if info.capabilities.kv.tokens_per_block:
+            reported["tokens_per_block"] = int(info.capabilities.kv.tokens_per_block)
+        return reported
+
+    from tensorrt_llm.grpc.openengine.bindings import server_pb2
 
     deadline = time.monotonic() + timeout
     channel, stub = _control_stub(endpoint)
@@ -975,7 +1012,7 @@ def read_engine_capacity(
                 if error.code() != grpc.StatusCode.UNAVAILABLE or time.monotonic() >= deadline:
                     raise
             time.sleep(interval)
-    reported: dict[str, int] = {}
+    reported = {}
     if info.capacity.max_running_requests:
         reported["max_batch_size"] = info.capacity.max_running_requests
     if info.capacity.kv_block_size:
@@ -1307,15 +1344,17 @@ class ServeStart:
             self._frontend_extra = ["--num_serve_frontends", "1"]
         engine_env = disagg_engine_env(env, command.args) if disagg else env
         self._engine_env = {k: v for k, v in engine_env.items() if k != cv.ENV_COUNTER_DIR}
+        self._protocol = resolve_protocol()
         engine_flags = []
-        if chain == cv.CHAIN_TRTLLM and iteration_stats_enabled(command.args):
-            engine_flags.append(ENGINE_LOAD_METRICS_FLAG)
-        if (
-            chain == cv.CHAIN_TRTLLM
-            and given_metrics_port is None
-            and engine_supports_metrics_port()
-        ):
-            engine_flags += [ENGINE_METRICS_PORT_OPTION, "0"]
+        if self._protocol == cv.PROTOCOL_OPENENGINE:
+            if chain == cv.CHAIN_TRTLLM and iteration_stats_enabled(command.args):
+                engine_flags.append(ENGINE_LOAD_METRICS_FLAG)
+            if (
+                chain == cv.CHAIN_TRTLLM
+                and given_metrics_port is None
+                and engine_supports_metrics_port()
+            ):
+                engine_flags += [ENGINE_METRICS_PORT_OPTION, "0"]
         self._engine_flags = engine_flags
         self._counter_dir = os.path.join(workdir, "counters")
         fe_env = disagg_frontend_env(env) if disagg else frontend_env(env)
@@ -1344,9 +1383,14 @@ class ServeStart:
 
     def _frontend_cmd(self, engine_endpoint: str, frontend_port: str | None) -> list[str]:
         command = self._command
-        cmd = list(command.prefix) + [command.model, "--openengine-endpoint", engine_endpoint]
-        if frontend_supports_ready_timeout():
-            cmd += ["--openengine-ready-timeout", str(FRONTEND_READY_TIMEOUT_S)]
+        if self._protocol == cv.PROTOCOL_SERVE_ENGINE:
+            cmd = list(command.prefix) + [command.model, "--engine-endpoint", engine_endpoint]
+            if frontend_supports_ready_timeout():
+                cmd += ["--engine-ready-timeout", str(FRONTEND_READY_TIMEOUT_S)]
+        else:
+            cmd = list(command.prefix) + [command.model, "--openengine-endpoint", engine_endpoint]
+            if frontend_supports_ready_timeout():
+                cmd += ["--openengine-ready-timeout", str(FRONTEND_READY_TIMEOUT_S)]
         if self._split.host is not None:
             cmd += ["--host", self._split.host]
         if frontend_port is not None:
@@ -1368,7 +1412,7 @@ class ServeStart:
                 self._command.model,
                 "--grpc",
                 "--grpc-protocol",
-                "openengine",
+                self._protocol,
                 "--host",
                 ENGINE_HOST,
                 "--port",

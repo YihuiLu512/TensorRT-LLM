@@ -227,8 +227,18 @@ def _counter_record(text: str) -> dict:
     return record
 
 
+def _is_serve_engine_protocol() -> bool:
+    return os.environ.get(cv.ENV_PROTOCOL, "") == cv.PROTOCOL_SERVE_ENGINE
+
+
 def _control_stub(endpoint: str):
     import grpc
+
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        channel = grpc.insecure_channel(endpoint)
+        return channel, se_pb.control_pb2_grpc.ControlServiceStub(channel)
 
     from tensorrt_llm.grpc.openengine.bindings import openengine_pb2_grpc
 
@@ -236,9 +246,42 @@ def _control_stub(endpoint: str):
     return channel, openengine_pb2_grpc.ControlStub(channel)
 
 
+def _serve_engine_load_counters(load) -> dict[str, int]:
+    """Map serve_engine.v1.LoadInfo.disagg counters to openengine_chain proof keys."""
+    if not load.HasField("disagg"):
+        return {}
+    dc = load.disagg
+    acc_agg = int(dc.accepted_aggregated)
+    acc_ctx = int(dc.accepted_context_only)
+    acc_gen = int(dc.accepted_generation_only)
+    total = acc_agg + acc_ctx + acc_gen
+    return {
+        cv.ENGINE_COUNTER_KEY: total,
+        ENGINE_ACCEPTED: total,
+        ENGINE_ACCEPTED_BUCKETS[BUCKET_AGGREGATED]: acc_agg,
+        ENGINE_ACCEPTED_BUCKETS[BUCKET_CONTEXT_ONLY]: acc_ctx,
+        ENGINE_ACCEPTED_BUCKETS[BUCKET_GENERATION_ONLY]: acc_gen,
+        ENGINE_PREFILL_READY_SENT: int(dc.context_done_emitted),
+    }
+
+
 def read_engine_counter(handle) -> int | None:
-    """``GetLoad().attributes[trtllm.counters.generate_received]``, or ``None``."""
+    """``GetLoad().attributes[trtllm.counters.generate_received]`` (or serve_engine equivalent), or ``None``."""
     import grpc
+
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        channel, stub = _control_stub(handle.engine_endpoint)
+        with channel:
+            try:
+                load = stub.GetLoad(se_pb.control_pb2.GetLoadRequest(), timeout=_RPC_TIMEOUT_S)
+            except grpc.RpcError as error:
+                if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                    return None
+                raise
+        counters = _serve_engine_load_counters(load)
+        return counters.get(cv.ENGINE_COUNTER_KEY, 0)
 
     from tensorrt_llm.grpc.openengine.bindings import server_pb2
 
@@ -311,6 +354,21 @@ def read_engine_name(handle) -> str | None:
     """The engine's name; the first call also keeps its :class:`EngineInfo` (:func:`engine_info`)."""
     if handle._engine_name is not None and handle in _ENGINE_INFO:
         return handle._engine_name
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        channel, stub = _control_stub(handle.engine_endpoint)
+        with channel:
+            info = stub.GetInfo(se_pb.control_pb2.GetInfoRequest(), timeout=_RPC_TIMEOUT_S)
+        caps = info.capabilities
+        disagg = caps.disagg if caps.HasField("disagg") else None
+        _ENGINE_INFO[handle] = EngineInfo(
+            instance_id=(disagg.instance_id or None) if disagg is not None else None,
+            kv_connector_enabled=(bool(disagg.transfer_backend) if disagg is not None else None),
+        )
+        handle._engine_name = caps.model.engine_name or None if caps.HasField("model") else None
+        return handle._engine_name
+
     from tensorrt_llm.grpc.openengine.bindings import server_pb2
 
     channel, stub = _control_stub(handle.engine_endpoint)
@@ -340,6 +398,19 @@ def engine_info(handle) -> EngineInfo | None:
 def read_engine_load(handle) -> dict[str, int] | None:
     """The engine's ``trtllm.counters.*`` attributes of ``GetLoad``; ``None`` if it has no ``GetLoad``."""
     import grpc
+
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        channel, stub = _control_stub(handle.engine_endpoint)
+        with channel:
+            try:
+                load = stub.GetLoad(se_pb.control_pb2.GetLoadRequest(), timeout=_RPC_TIMEOUT_S)
+            except grpc.RpcError as error:
+                if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                    return None
+                raise
+        return _serve_engine_load_counters(load)
 
     from tensorrt_llm.grpc.openengine.bindings import server_pb2
 
@@ -536,8 +607,9 @@ def check_topology(handle, *, gpu_pid_reader=gpu_pids, tree_reader=live_process_
     args = _cmdline(handle.frontend.pid)
     if args is None:
         return Check(INCOMPLETE, "front end has exited; cannot read its command line")
-    if "--openengine-endpoint" not in args:
-        return Check(FAIL, f"front end command line lacks --openengine-endpoint: {args}")
+    expected_flag = "--engine-endpoint" if _is_serve_engine_protocol() else "--openengine-endpoint"
+    if expected_flag not in args:
+        return Check(FAIL, f"front end command line lacks {expected_flag}: {args}")
     on_gpu = gpu_pid_reader()
     if on_gpu is None:
         return Check(INCOMPLETE, "nvidia-smi unavailable; GPU use of the front end not checked")
@@ -551,7 +623,7 @@ def check_topology(handle, *, gpu_pid_reader=gpu_pids, tree_reader=live_process_
             "nvidia-smi lists no engine process either (other PID namespace?); "
             "GPU use of the front end not checked",
         )
-    return Check(OK, "front end started with --openengine-endpoint and holds no GPU")
+    return Check(OK, f"front end started with {expected_flag} and holds no GPU")
 
 
 # ----------------------------------------------------------------------------- disaggregated servers

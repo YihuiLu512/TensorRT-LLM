@@ -143,7 +143,11 @@ def test_files(entries: list[str]) -> list[str]:
 
 
 def run_env(
-    chain: str, out: str, base: dict[str, str], topology: str | None = None
+    chain: str,
+    out: str,
+    base: dict[str, str],
+    topology: str | None = None,
+    protocol: str | None = None,
 ) -> dict[str, str]:
     env = dict(base)
     if chain == cv.CHAIN_NONE:
@@ -154,6 +158,8 @@ def run_env(
         env.pop(cv.ENV_TOPOLOGY, None)
     else:
         env[cv.ENV_TOPOLOGY] = topology
+    if protocol is not None:
+        env[cv.ENV_PROTOCOL] = protocol
     env[cv.ENV_RESULTS_DIR] = out
     env.setdefault("LLM_ROOT", _REPO)
     env["PYTHONPATH"] = os.pathsep.join(
@@ -391,6 +397,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=(cv.TOPOLOGY_DISAGG,),
         help=f"set {cv.ENV_TOPOLOGY}: move aggregated tests to the disaggregated form",
     )
+    parser.add_argument(
+        "--protocol",
+        choices=cv.PROTOCOLS,
+        default=None,
+        help=f"set {cv.ENV_PROTOCOL}: gRPC protocol ('openengine' or 'serve_engine')",
+    )
     parser.add_argument("--timeout", type=int, default=7200, help="per-test timeout (s)")
     parser.add_argument(
         "--waives", help="waives file (CI: tests/integration/test_lists/waives.txt)"
@@ -424,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     # pytest runs in tests/integration/defs, not in the caller's directory.
     waives = os.path.abspath(args.waives) if args.waives else None
     extra = [a for a in args.extra if a != "--"]
-    env = run_env(args.chain, out, dict(os.environ), topology)
+    env = run_env(args.chain, out, dict(os.environ), topology, protocol=args.protocol)
     print("cwd:", _DEFS)
     print(
         "env:",
@@ -432,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
             k: env.get(k)
             for k in (
                 cv.ENV_CHAIN,
+                cv.ENV_PROTOCOL,
                 cv.ENV_TOPOLOGY,
                 cv.ENV_RESULTS_DIR,
                 "LLM_ROOT",

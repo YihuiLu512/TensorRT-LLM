@@ -790,8 +790,13 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
                 sampled_at_unix_nanos=rk_ts,
             )
 
-        if self._session.capabilities.disagg.transfer_backend:
-            dc = self._session.disagg_counters
+        dc = self._session.disagg_counters
+        if self._session.capabilities.disagg.transfer_backend or (
+            dc.accepted_aggregated
+            or dc.accepted_context_only
+            or dc.accepted_generation_only
+            or dc.context_done_emitted
+        ):
             load.disagg.CopyFrom(
                 pb.control_pb2.DisaggLoadInfo(
                     accepted_aggregated=dc.accepted_aggregated,

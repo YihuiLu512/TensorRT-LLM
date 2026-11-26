@@ -10,6 +10,12 @@ CHAIN_GLM = "glm"
 CHAIN_DS = "ds"
 CHAINS = (CHAIN_TRTLLM, CHAIN_GLM, CHAIN_DS)
 
+# Selects the gRPC protocol used by the chain ("openengine" default, or "serve_engine").
+ENV_PROTOCOL = "TRTLLM_TEST_CHAIN_PROTOCOL"
+PROTOCOL_OPENENGINE = "openengine"
+PROTOCOL_SERVE_ENGINE = "serve_engine"
+PROTOCOLS = (PROTOCOL_OPENENGINE, PROTOCOL_SERVE_ENGINE)
+
 # Selects how RemoteOpenAIServer starts the server of an aggregated test: unset or empty
 # starts one server; "disagg" starts a context worker and a generation worker, each
 # through the chain when one is selected (the glm chain refuses it), and a disaggregated

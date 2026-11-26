@@ -604,6 +604,7 @@ class ServeEngineRequestOutput:
                 self.prompt_token_ids = list(unpacked.expanded_prompt_tokens)
             self.disaggregated_params = unpacked
             out.disaggregated_params = unpacked
+            self._facade._record_prefill_ready_received()
 
         # Sequence finalization (SEQ_FINAL)
         if row.is_seq_final or row.finish != pb.common_pb2.FINISH_REASON_NOT_FINISHED:
@@ -820,6 +821,13 @@ class ServeEngineLLM:
         self._last_iter_seen: int | None = None
         self._kv_events_buffer: list[dict[str, Any]] = []
         self._kv_events_task: asyncio.Task[None] | None = None
+        self._counter: Any = None
+        try:
+            from tensorrt_llm.serve.openengine_poc.contracts import GenerateSentCounter
+
+            self._counter = GenerateSentCounter()
+        except Exception:
+            self._counter = None
 
         self.postproc_pool: PostprocPool | None = create_postproc_pool(postproc_workers)
 
@@ -985,6 +993,11 @@ class ServeEngineLLM:
                 pass
 
         self._healthy = True
+        if self._counter is not None:
+            try:
+                self._counter.start()
+            except Exception as exc:
+                logger.warning("Could not start ServeEngineLLM generate_sent counter: %s", exc)
         if start_health_watcher:
             self._health_task = asyncio.create_task(self._watch_health(), name="se-health-watcher")
         if subscribe_kv_events:
@@ -1156,6 +1169,11 @@ class ServeEngineLLM:
             self._channel = None
         if self.postproc_pool is not None:
             await self.postproc_pool.aclose()
+        if self._counter is not None:
+            try:
+                self._counter.close()
+            except Exception:
+                pass
 
     # --- Disagg & Server info properties --------------------------------------
 
@@ -1192,9 +1210,30 @@ class ServeEngineLLM:
                 fields["kv_cache_hash_algo"] = caps.kv.hash_algo
         return fields
 
+    def _record_generate_sent(self, phase: int) -> None:
+        if self._counter is None:
+            return
+        bucket = "aggregated"
+        if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+            bucket = "context_only"
+        elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+            bucket = "generation_only"
+        try:
+            self._counter.increment(1, bucket=bucket)
+        except Exception:
+            pass
+
+    def _record_prefill_ready_received(self) -> None:
+        if self._counter is None:
+            return
+        try:
+            self._counter.add("prefill_ready_received", 1)
+        except Exception:
+            pass
+
     def engine_block(self) -> dict[str, Any]:
         caps = self._capabilities.capabilities
-        return {
+        block: dict[str, Any] = {
             "kind": "serve_engine_v1",
             "endpoint": self.endpoint,
             "engine_name": caps.model.engine_name if caps.HasField("model") else "",
@@ -1202,6 +1241,9 @@ class ServeEngineLLM:
             "instance_id": caps.disagg.instance_id if caps.HasField("disagg") else "",
             "session_id": self._session.session_id if self._session else 0,
         }
+        if self._counter is not None:
+            block["generate_sent"] = self._counter.value
+        return block
 
     # --- Tokenization / Preprocessing -----------------------------------------
 
@@ -1390,6 +1432,7 @@ class ServeEngineLLM:
             )
 
         stream = self._session.submit(mapped.request, validate=False)
+        self._record_generate_sent(int(mapped.request.phase))
         return ServeEngineRequestOutput(
             facade=self,
             request_id=req_id,
@@ -1424,6 +1467,7 @@ class ServeEngineLLM:
             **kwargs,
         )
         stream = self._session.submit(mapped.request, validate=False)
+        self._record_generate_sent(int(mapped.request.phase))
         return ServeEngineRequestOutput(
             facade=self,
             request_id=req_id,
