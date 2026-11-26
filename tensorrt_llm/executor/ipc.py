@@ -440,6 +440,10 @@ class ZeroMqQueue:
 
     def _parse_data(self, data: bytes) -> Any:
         """Parse data and optionally verify HMAC signature."""
+        if len(data) >= 38 and data[0] == 0x53 and data[1] in (1, 2, 3, 4, 5):
+            # Serve-engine raw binary HMAC proto frame (magic=0x53); return raw bytes
+            # wrapped in a lightweight marker without invoking pickle.loads.
+            return ("__serve_engine_raw__", data)
         if self.use_hmac_encryption:
             # Split data and HMAC
             message_data = data[:-32]

@@ -1,0 +1,677 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Session-owned blob/SHM/CUDA_IPC store and BlobService gRPC servicer (CTL-11..CTL-13)."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import logging
+import threading
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+import grpc
+
+from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SESSION_BLOB_QUOTA_BYTES = 256 * 1024 * 1024  # 256 MiB
+DEFAULT_HOST_BLOB_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+DEFAULT_BLOB_TTL_MS = 300_000  # 5 minutes
+DEFAULT_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MiB
+
+
+class BlobQuotaExceededError(RuntimeError):
+    """Raised when storing or growing a blob exceeds session or host quota."""
+
+
+class BlobNotFoundError(KeyError):
+    """Raised when a blob_id does not exist or is not owned by the caller session."""
+
+
+@dataclasses.dataclass
+class BlobRecord:
+    """One blob or SHM/CUDA_IPC allocation owned by a session."""
+
+    blob_id: int
+    session_id: int
+    handle: int | None = None
+    data: bytearray = dataclasses.field(default_factory=bytearray)
+    digest: bytes = b""
+    created_monotonic: float = dataclasses.field(default_factory=time.monotonic)
+    shm_location: Any | None = None
+    cuda_keepalive: Any | None = None
+    size_override: int | None = None
+    is_input: bool = False
+
+    @property
+    def size(self) -> int:
+        if self.size_override is not None:
+            return self.size_override
+        return len(self.data)
+
+
+class BlobStore:
+    """Thread-safe blob repository with per-session and host byte quotas, SHM and CUDA_IPC tracking.
+
+    Supports:
+      - Creating output blobs (optionally append-only segments keyed by ``(session_id, handle)``).
+      - Registering SHM / CUDA_IPC allocations so session cleanup or ``ReleaseBlobs`` reclaims them.
+      - Storing uploaded input blobs (``UploadBlob``) with SHA-256 verification.
+      - Reading byte ranges ``[offset, offset + length)`` for streaming ``FetchBlob``.
+      - Releasing by ``blob_id``, by ``(session_id, handle)``, by ``session_id``, or by TTL.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_quota_bytes: int = DEFAULT_SESSION_BLOB_QUOTA_BYTES,
+        host_quota_bytes: int = DEFAULT_HOST_BLOB_QUOTA_BYTES,
+        blob_ttl_ms: int = DEFAULT_BLOB_TTL_MS,
+        chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+    ) -> None:
+        self.session_quota_bytes = int(session_quota_bytes)
+        self.host_quota_bytes = int(host_quota_bytes)
+        self.blob_ttl_ms = int(blob_ttl_ms)
+        self.chunk_bytes = max(1, int(chunk_bytes))
+
+        self._lock = threading.RLock()
+        self._next_blob_id = 1
+        self._records: dict[int, BlobRecord] = {}
+        self._session_bytes: dict[int, int] = {}
+        self._host_bytes: int = 0
+        # Index: (session_id, handle) -> set[blob_id]
+        self._by_session_handle: dict[tuple[int, int], set[int]] = {}
+        # Index: session_id -> set[blob_id]
+        self._by_session: dict[int, set[int]] = {}
+
+    @property
+    def host_used_bytes(self) -> int:
+        with self._lock:
+            return self._host_bytes
+
+    def session_used_bytes(self, session_id: int) -> int:
+        with self._lock:
+            return self._session_bytes.get(session_id, 0)
+
+    def check_quota(self, session_id: int, additional_bytes: int) -> bool:
+        """Return True if ``additional_bytes`` fits within both session and host quotas."""
+        if additional_bytes <= 0:
+            return True
+        with self._lock:
+            self._evict_expired_locked()
+            if self.host_quota_bytes > 0 and (
+                self._host_bytes + additional_bytes > self.host_quota_bytes
+            ):
+                return False
+            if session_id != 0 and self.session_quota_bytes > 0:
+                cur = self._session_bytes.get(session_id, 0)
+                if cur + additional_bytes > self.session_quota_bytes:
+                    return False
+            return True
+
+    def _charge_locked(self, session_id: int, delta_bytes: int) -> None:
+        if delta_bytes <= 0:
+            return
+        if self.host_quota_bytes > 0 and self._host_bytes + delta_bytes > self.host_quota_bytes:
+            raise BlobQuotaExceededError(
+                f"host blob quota exceeded: used={self._host_bytes} + {delta_bytes} > {self.host_quota_bytes}"
+            )
+        if session_id != 0 and self.session_quota_bytes > 0:
+            cur = self._session_bytes.get(session_id, 0)
+            if cur + delta_bytes > self.session_quota_bytes:
+                raise BlobQuotaExceededError(
+                    f"session {session_id} blob quota exceeded: used={cur} + {delta_bytes} > "
+                    f"{self.session_quota_bytes}"
+                )
+        self._host_bytes += delta_bytes
+        if session_id != 0:
+            self._session_bytes[session_id] = self._session_bytes.get(session_id, 0) + delta_bytes
+
+    def _release_charge_locked(self, session_id: int, delta_bytes: int) -> None:
+        if delta_bytes <= 0:
+            return
+        self._host_bytes = max(0, self._host_bytes - delta_bytes)
+        if session_id != 0:
+            cur = self._session_bytes.get(session_id, 0)
+            nxt = max(0, cur - delta_bytes)
+            if nxt == 0:
+                self._session_bytes.pop(session_id, None)
+            else:
+                self._session_bytes[session_id] = nxt
+
+    def _alloc_id_locked(self) -> int:
+        bid = self._next_blob_id
+        self._next_blob_id += 1
+        return bid
+
+    def _index_locked(self, rec: BlobRecord) -> None:
+        self._records[rec.blob_id] = rec
+        self._by_session.setdefault(rec.session_id, set()).add(rec.blob_id)
+        if rec.handle is not None:
+            self._by_session_handle.setdefault((rec.session_id, rec.handle), set()).add(rec.blob_id)
+
+    def _drop_record_locked(self, blob_id: int) -> bool:
+        rec = self._records.pop(blob_id, None)
+        if rec is None:
+            return False
+        self._release_charge_locked(rec.session_id, rec.size)
+        sess_set = self._by_session.get(rec.session_id)
+        if sess_set is not None:
+            sess_set.discard(blob_id)
+            if not sess_set:
+                self._by_session.pop(rec.session_id, None)
+        if rec.handle is not None:
+            key = (rec.session_id, rec.handle)
+            h_set = self._by_session_handle.get(key)
+            if h_set is not None:
+                h_set.discard(blob_id)
+                if not h_set:
+                    self._by_session_handle.pop(key, None)
+        if rec.shm_location is not None:
+            try:
+                wire_codec.unlink_shm(rec.shm_location)
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                logger.warning("Failed to unlink SHM %s: %s", rec.shm_location.name, exc)
+        rec.cuda_keepalive = None
+        return True
+
+    def _evict_expired_locked(self) -> int:
+        if self.blob_ttl_ms <= 0:
+            return 0
+        cutoff = time.monotonic() - (self.blob_ttl_ms / 1000.0)
+        expired = [bid for bid, rec in self._records.items() if rec.created_monotonic < cutoff]
+        for bid in expired:
+            self._drop_record_locked(bid)
+        return len(expired)
+
+    def evict_expired(self) -> int:
+        with self._lock:
+            return self._evict_expired_locked()
+
+    def put_blob(
+        self,
+        session_id: int,
+        data: bytes | bytearray,
+        *,
+        handle: int | None = None,
+        compute_digest: bool = True,
+        is_input: bool = False,
+    ) -> Any:
+        """Store raw bytes in the repository and return a ``common_pb2.BlobLocation``."""
+        raw = bytes(data)
+        digest = hashlib.sha256(raw).digest() if compute_digest else b""
+        with self._lock:
+            self._evict_expired_locked()
+            self._charge_locked(session_id, len(raw))
+            bid = self._alloc_id_locked()
+            rec = BlobRecord(
+                blob_id=bid,
+                session_id=session_id,
+                handle=handle,
+                data=bytearray(raw),
+                digest=digest,
+                is_input=is_input,
+            )
+            self._index_locked(rec)
+        return pb.common_pb2.BlobLocation(blob_id=bid, size=len(raw), digest=digest)
+
+    def create_append_blob(
+        self,
+        session_id: int,
+        *,
+        handle: int | None = None,
+        initial_data: bytes = b"",
+    ) -> Any:
+        """Create an append-only blob segment (for streaming generation logits/tensors)."""
+        with self._lock:
+            self._evict_expired_locked()
+            if initial_data:
+                self._charge_locked(session_id, len(initial_data))
+            bid = self._alloc_id_locked()
+            rec = BlobRecord(
+                blob_id=bid,
+                session_id=session_id,
+                handle=handle,
+                data=bytearray(initial_data),
+                digest=b"",
+            )
+            self._index_locked(rec)
+        return pb.common_pb2.BlobLocation(blob_id=bid, size=len(initial_data), digest=b"")
+
+    def append_blob(self, session_id: int, blob_id: int, chunk: bytes) -> int:
+        """Append bytes to an existing append-only blob and return new total size."""
+        with self._lock:
+            rec = self._records.get(blob_id)
+            if rec is None or (rec.session_id != 0 and rec.session_id != session_id):
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            self._charge_locked(rec.session_id, len(chunk))
+            rec.data.extend(chunk)
+            rec.digest = b""  # invalidated until read/finalized
+            return len(rec.data)
+
+    def write_at_blob(self, session_id: int, blob_id: int, offset: int, chunk: bytes) -> int:
+        """Write/overwrite bytes at ``offset`` in an append-only blob (for beam replace_from)."""
+        with self._lock:
+            rec = self._records.get(blob_id)
+            if rec is None or (rec.session_id != 0 and rec.session_id != session_id):
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            end = offset + len(chunk)
+            cur_len = len(rec.data)
+            if end > cur_len:
+                grow = end - cur_len
+                self._charge_locked(rec.session_id, grow)
+                rec.data.extend(b"\x00" * grow)
+            rec.data[offset:end] = chunk
+            rec.digest = b""
+            return len(rec.data)
+
+    def register_shm(
+        self,
+        session_id: int,
+        shm_loc: Any,
+        *,
+        handle: int | None = None,
+    ) -> int:
+        """Track a POSIX SHM allocation under session quota & cleanup lifecycle."""
+        size = int(shm_loc.size)
+        with self._lock:
+            self._evict_expired_locked()
+            self._charge_locked(session_id, size)
+            bid = self._alloc_id_locked()
+            rec = BlobRecord(
+                blob_id=bid,
+                session_id=session_id,
+                handle=handle,
+                shm_location=shm_loc,
+                size_override=size,
+            )
+            self._index_locked(rec)
+            return bid
+
+    def register_cuda_ipc(
+        self,
+        session_id: int,
+        keepalive_tensor: Any,
+        size_bytes: int,
+        *,
+        handle: int | None = None,
+    ) -> int:
+        """Pin a CUDA tensor for CUDA IPC under session quota until released."""
+        size = int(size_bytes)
+        with self._lock:
+            self._evict_expired_locked()
+            self._charge_locked(session_id, size)
+            bid = self._alloc_id_locked()
+            rec = BlobRecord(
+                blob_id=bid,
+                session_id=session_id,
+                handle=handle,
+                cuda_keepalive=keepalive_tensor,
+                size_override=size,
+            )
+            self._index_locked(rec)
+            return bid
+
+    def get_bytes(self, blob_id: int, *, session_id: int | None = None) -> bytes:
+        """Read full bytes of a blob (validating session ownership when session_id is given)."""
+        with self._lock:
+            self._evict_expired_locked()
+            rec = self._records.get(blob_id)
+            if rec is None:
+                raise BlobNotFoundError(f"blob_id={blob_id} not found")
+            if session_id is not None and rec.session_id != 0 and rec.session_id != session_id:
+                raise BlobNotFoundError(
+                    f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
+                )
+            if rec.shm_location is not None:
+                return wire_codec.read_shm_bytes(rec.shm_location, unlink=False)
+            return bytes(rec.data)
+
+    def read_range(
+        self,
+        blob_id: int,
+        *,
+        session_id: int,
+        offset: int = 0,
+        length: int = 0,
+    ) -> tuple[bytes, bytes]:
+        """Read ``[offset, offset + length)`` (or to EOF if length == 0).
+
+        Returns ``(slice_bytes, sha256_digest_of_slice)``.
+        """
+        with self._lock:
+            self._evict_expired_locked()
+            rec = self._records.get(blob_id)
+            if rec is None:
+                raise BlobNotFoundError(f"blob_id={blob_id} not found")
+            if rec.session_id != 0 and rec.session_id != session_id:
+                raise BlobNotFoundError(
+                    f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
+                )
+            if rec.shm_location is not None:
+                full = wire_codec.read_shm_bytes(rec.shm_location, unlink=False)
+            else:
+                full = bytes(rec.data)
+        total = len(full)
+        if offset > total:
+            raise ValueError(f"offset {offset} exceeds blob size {total}")
+        end = total if length == 0 else min(total, offset + length)
+        chunk = full[offset:end]
+        digest = hashlib.sha256(chunk).digest()
+        return chunk, digest
+
+    def release_blob_ids(self, session_id: int, blob_ids: list[int] | tuple[int, ...]) -> int:
+        """Idempotently release specific blob_ids belonging to ``session_id``."""
+        released = 0
+        with self._lock:
+            for bid in blob_ids:
+                rec = self._records.get(bid)
+                if rec is None:
+                    continue
+                if session_id != 0 and rec.session_id != 0 and rec.session_id != session_id:
+                    continue
+                if self._drop_record_locked(bid):
+                    released += 1
+        return released
+
+    def release_handles(self, session_id: int, handles: list[int] | tuple[int, ...]) -> int:
+        """Idempotently release all blobs/SHM/CUDA_IPC tracked under ``(session_id, handle)``."""
+        released = 0
+        with self._lock:
+            for h in handles:
+                bids = list(self._by_session_handle.get((session_id, h), ()))
+                for bid in bids:
+                    if self._drop_record_locked(bid):
+                        released += 1
+        return released
+
+    def release_session(self, session_id: int) -> int:
+        """Release all blobs, SHM segments, and pinned CUDA IPC tensors owned by a session."""
+        released = 0
+        with self._lock:
+            bids = list(self._by_session.get(session_id, ()))
+            for bid in bids:
+                if self._drop_record_locked(bid):
+                    released += 1
+        return released
+
+    def release_all(self) -> int:
+        """Release every object in the store (used on server shutdown)."""
+        released = 0
+        with self._lock:
+            for bid in list(self._records):
+                if self._drop_record_locked(bid):
+                    released += 1
+        return released
+
+    def encode_tensor_ref(
+        self,
+        tensor: Any,
+        *,
+        session_id: int,
+        handle: int | None,
+        preferred_deliveries: list[int] | tuple[int, ...],
+        max_inline_bytes: int,
+    ) -> Any:
+        """Serialize a tensor into ``common_pb2.TensorRef`` following delivery preference order."""
+        # Prefer CUDA_IPC directly when tensor is on CUDA and negotiated first.
+        for delivery in preferred_deliveries:
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
+                ipc = wire_codec.make_cuda_ipc_ref(tensor)
+                if ipc is not None:
+                    ref, keepalive = ipc
+                    self.register_cuda_ipc(
+                        session_id,
+                        keepalive,
+                        int(ref.cuda_ipc.size),
+                        handle=handle,
+                    )
+                    return ref
+                break
+            if delivery in (
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_SHM,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ):
+                break
+
+        dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor)
+        nbytes = len(raw)
+
+        # Inline when allowed and within threshold.
+        if (
+            pb.common_pb2.TENSOR_DELIVERY_INLINE in preferred_deliveries
+            and nbytes <= max_inline_bytes
+        ):
+            return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
+
+        for delivery in preferred_deliveries:
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
+                # Check quota before creating SHM file so we never leak on quota failure.
+                if not self.check_quota(session_id, nbytes):
+                    raise BlobQuotaExceededError(
+                        f"SHM tensor ({nbytes} B) exceeds session/host blob quota"
+                    )
+                loc = wire_codec.write_shm_bytes(raw)
+                try:
+                    self.register_shm(session_id, loc, handle=handle)
+                except BaseException:
+                    wire_codec.unlink_shm(loc)
+                    raise
+                return pb.common_pb2.TensorRef(dtype=dt, shape=shape, shm=loc)
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+                loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
+                return pb.common_pb2.TensorRef(dtype=dt, shape=shape, blob=loc)
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE and nbytes <= max_inline_bytes:
+                return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
+
+        # Fallback to blob fetch if permitted or inline if small enough.
+        if pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH in preferred_deliveries:
+            loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
+            return pb.common_pb2.TensorRef(dtype=dt, shape=shape, blob=loc)
+        return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
+
+    def resolve_tensor_ref_bytes(
+        self,
+        ref: Any,
+        *,
+        session_id: int,
+    ) -> tuple[int, list[int], bytes]:
+        """Resolve a ``common_pb2.TensorRef`` to ``(dtype, shape, raw_bytes)``."""
+        loc = ref.WhichOneof("location")
+        shape = [int(d) for d in ref.shape]
+        if loc == "inline_bytes":
+            return int(ref.dtype), shape, bytes(ref.inline_bytes)
+        if loc == "shm":
+            raw = wire_codec.read_shm_bytes(ref.shm, unlink=False)
+            return int(ref.dtype), shape, raw
+        if loc == "blob":
+            raw = self.get_bytes(int(ref.blob.blob_id), session_id=session_id)
+            if ref.blob.digest:
+                actual = hashlib.sha256(raw).digest()
+                if actual != bytes(ref.blob.digest):
+                    raise ValueError(f"blob_id={ref.blob.blob_id} digest mismatch")
+            return int(ref.dtype), shape, raw
+        if loc == "cuda_ipc":
+            t = wire_codec.open_cuda_ipc_ref(ref)
+            return wire_codec.tensor_to_raw_bytes(t)
+        raise ValueError("TensorRef has no location set")
+
+
+class BlobServiceServicer(pb.control_pb2_grpc.BlobServiceServicer):
+    """gRPC BlobService implementation (CTL-11 FetchBlob, CTL-12 UploadBlob, CTL-13 ReleaseBlobs)."""
+
+    def __init__(self, store: BlobStore) -> None:
+        self._store = store
+
+    @property
+    def store(self) -> BlobStore:
+        return self._store
+
+    async def FetchBlob(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[Any]:
+        try:
+            data, digest = self._store.read_range(
+                int(request.blob_id),
+                session_id=int(request.session_id),
+                offset=int(request.offset),
+                length=int(request.length),
+            )
+        except BlobNotFoundError as exc:
+            await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+            return
+        except ValueError as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return
+
+        base_offset = int(request.offset)
+        chunk_size = self._store.chunk_bytes
+        total = len(data)
+        if total == 0:
+            yield pb.control_pb2.BlobChunk(
+                data=b"",
+                offset=base_offset,
+                eof=True,
+                digest=digest,
+            )
+            return
+
+        pos = 0
+        while pos < total:
+            end = min(total, pos + chunk_size)
+            is_last = end >= total
+            yield pb.control_pb2.BlobChunk(
+                data=data[pos:end],
+                offset=base_offset + pos,
+                eof=is_last,
+                digest=digest if is_last else b"",
+            )
+            pos = end
+
+    async def UploadBlob(
+        self,
+        request_iterator: AsyncIterator[Any],
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        header = None
+        buf = bytearray()
+        session_id = 0
+        expected_total = 0
+        expected_digest = b""
+
+        async for msg in request_iterator:
+            kind = msg.WhichOneof("payload")
+            if header is None:
+                if kind != "header":
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "first UploadBlobRequest message must be header",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                header = msg.header
+                session_id = int(header.session_id)
+                expected_total = int(header.total_size)
+                expected_digest = bytes(header.digest)
+                if expected_digest and len(expected_digest) != 32:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"UploadBlobHeader.digest must be 32 bytes (SHA-256), got {len(expected_digest)}",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                if not self._store.check_quota(session_id, expected_total):
+                    await context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        f"UploadBlob total_size={expected_total} exceeds session/host blob quota",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+            else:
+                if kind != "chunk":
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "subsequent UploadBlobRequest messages must be chunk",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                chunk = msg.chunk
+                if expected_total > 0 and len(buf) + len(chunk) > expected_total:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"uploaded bytes ({len(buf) + len(chunk)}) exceed declared total_size ({expected_total})",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                if not self._store.check_quota(session_id, len(buf) + len(chunk)):
+                    await context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        "UploadBlob exceeded session/host blob quota",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                buf.extend(chunk)
+
+        if header is None:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "UploadBlob stream ended without header",
+            )
+            return pb.control_pb2.UploadBlobResponse()
+
+        if expected_total > 0 and len(buf) != expected_total:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"uploaded byte count {len(buf)} != declared total_size {expected_total}",
+            )
+            return pb.control_pb2.UploadBlobResponse()
+
+        actual_digest = hashlib.sha256(buf).digest()
+        if expected_digest and actual_digest != expected_digest:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "UploadBlob SHA-256 digest mismatch",
+            )
+            return pb.control_pb2.UploadBlobResponse()
+
+        try:
+            loc = self._store.put_blob(
+                session_id,
+                buf,
+                handle=None,
+                compute_digest=True,
+                is_input=True,
+            )
+        except BlobQuotaExceededError as exc:
+            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(exc))
+            return pb.control_pb2.UploadBlobResponse()
+
+        return pb.control_pb2.UploadBlobResponse(blob=loc)
+
+    async def ReleaseBlobs(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        session_id = int(request.session_id)
+        released = 0
+        if request.blob_ids:
+            released += self._store.release_blob_ids(session_id, list(request.blob_ids))
+        if request.handles:
+            released += self._store.release_handles(session_id, list(request.handles))
+        return pb.control_pb2.ReleaseBlobsResponse(released_count=released)
+
+
+__all__ = [
+    "BlobNotFoundError",
+    "BlobQuotaExceededError",
+    "BlobRecord",
+    "BlobServiceServicer",
+    "BlobStore",
+    "DEFAULT_BLOB_TTL_MS",
+    "DEFAULT_CHUNK_BYTES",
+    "DEFAULT_HOST_BLOB_QUOTA_BYTES",
+    "DEFAULT_SESSION_BLOB_QUOTA_BYTES",
+]

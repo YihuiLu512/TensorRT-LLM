@@ -1340,6 +1340,27 @@ def launch_visual_gen_server(
     "a middleware class or an async HTTP middleware function.",
     status="prototype")
 @stability_option(
+    "--engine-endpoint",
+    type=str,
+    default=None,
+    help="Serve the OpenAI API from an external trtllm.serve_engine.v1 engine at "
+    "host:port instead of loading the model.",
+    status="prototype")
+@stability_option(
+    "--engine-ready-timeout",
+    type=float,
+    default=None,
+    help="With --engine-endpoint: seconds to wait at startup for the "
+    "engine to become ready (default: 1800).",
+    status="prototype")
+@stability_option(
+    "--engine-control-timeout",
+    type=float,
+    default=None,
+    help="With --engine-endpoint: seconds allowed for each Control RPC "
+    "to the engine (default: 5).",
+    status="prototype")
+@stability_option(
     "--openengine-endpoint",
     type=str,
     default=None,
@@ -1378,7 +1399,7 @@ def launch_visual_gen_server(
     help="Run the selected gRPC protocol instead of the OpenAI HTTP server.",
     status="prototype")
 @stability_option("--grpc-protocol",
-                  type=click.Choice(["smg", "openengine"]),
+                  type=click.Choice(["smg", "openengine", "serve_engine"]),
                   default="smg",
                   help="Protocol used when --grpc is enabled.",
                   status="prototype")
@@ -1525,6 +1546,9 @@ def serve(
     report_addr: Optional[str],
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
+    engine_endpoint: Optional[str],
+    engine_ready_timeout: Optional[float],
+    engine_control_timeout: Optional[float],
     openengine_endpoint: Optional[str],
     openengine_ready_timeout: Optional[float],
     openengine_control_timeout: Optional[float],
@@ -1535,6 +1559,14 @@ def serve(
     MODEL: model name or Hugging Face checkpoint path
     """
     logger.set_level(log_level)
+    for flag, timeout in (("--engine-ready-timeout", engine_ready_timeout),
+                          ("--engine-control-timeout", engine_control_timeout)):
+        if timeout is not None:
+            if engine_endpoint is None:
+                raise click.UsageError(f"{flag} requires --engine-endpoint")
+            if not 0 < timeout < float("inf"):
+                raise click.UsageError(
+                    f"{flag} must be a finite number greater than 0")
     for flag, timeout in (("--openengine-ready-timeout",
                            openengine_ready_timeout),
                           ("--openengine-control-timeout",
@@ -1549,7 +1581,14 @@ def serve(
     if openengine_allow_newer_schema and openengine_endpoint is None:
         raise click.UsageError(
             "--openengine-allow-newer-schema requires --openengine-endpoint")
-    if openengine_endpoint is not None:
+    if engine_endpoint is not None and openengine_endpoint is not None:
+        raise click.UsageError(
+            "--engine-endpoint cannot be combined with --openengine-endpoint")
+    for remote_flag, remote_endpoint in (("--engine-endpoint", engine_endpoint),
+                                         ("--openengine-endpoint",
+                                          openengine_endpoint)):
+        if remote_endpoint is None:
+            continue
         conflicting = {
             "--grpc": grpc,
             "--enable_sleep_mode": enable_sleep_mode,
@@ -1563,9 +1602,8 @@ def serve(
         used = [name for name, value in conflicting.items() if value]
         if used:
             raise click.UsageError(
-                f"--openengine-endpoint cannot be combined with {', '.join(used)}"
-            )
-        engine_host, _, engine_port = openengine_endpoint.rpartition(":")
+                f"{remote_flag} cannot be combined with {', '.join(used)}")
+        engine_host, _, engine_port = remote_endpoint.rpartition(":")
         if engine_host.startswith("[") and engine_host.endswith("]"):
             try:
                 ipaddress.IPv6Address(engine_host[1:-1])
@@ -1579,8 +1617,8 @@ def serve(
                 or not engine_port.isdigit()
                 or not 0 < int(engine_port) < 65536):
             raise click.UsageError(
-                "--openengine-endpoint must be host:port, with an IPv6 host "
-                f"in brackets as in [::1]:8000, got {openengine_endpoint!r}")
+                f"{remote_flag} must be host:port, with an IPv6 host "
+                f"in brackets as in [::1]:8000, got {remote_endpoint!r}")
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
             gpus_per_node = 1
@@ -1701,8 +1739,8 @@ def serve(
             "text-generation server.")
 
     def _serve_llm():
-        # The OpenEngine path never builds an LLM, so it is not an LLM startup.
-        if openengine_endpoint is None:
+        # Remote engine paths never build an LLM, so they are not an LLM startup.
+        if openengine_endpoint is None and engine_endpoint is None:
             try:
                 from tensorrt_llm.usage.usage_lib import _mark_llm_startup
                 _mark_llm_startup()
@@ -1790,7 +1828,7 @@ def serve(
 
         _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
         # Preserve requested settings for failures before entering the LLM constructor.
-        if openengine_endpoint is None:
+        if openengine_endpoint is None and engine_endpoint is None:
             try:
                 from tensorrt_llm.usage.usage_lib import \
                     _capture_startup_context
@@ -1811,11 +1849,12 @@ def serve(
             disagg_cluster_config = DisaggClusterConfig(
                 cluster_uri=disagg_cluster_uri)
 
-        if (openengine_endpoint is not None
+        if ((openengine_endpoint is not None or engine_endpoint is not None)
                 and disagg_cluster_config is not None and server_role is None):
+            flag_name = ("--engine-endpoint" if engine_endpoint is not None else
+                         "--openengine-endpoint")
             raise click.UsageError(
-                "--openengine-endpoint with a disagg_cluster needs --server_role"
-            )
+                f"{flag_name} with a disagg_cluster needs --server_role")
         if metadata_server_cfg is not None or disagg_cluster_config is not None:
             assert (
                 server_role is not None
@@ -1840,9 +1879,10 @@ def serve(
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
-            if effective_num_serve_frontends != 1 and grpc_protocol != "openengine":
+            if effective_num_serve_frontends != 1 and grpc_protocol not in (
+                    "openengine", "serve_engine"):
                 raise click.UsageError(
-                    "Multiple gRPC frontends require --grpc-protocol openengine."
+                    "Multiple gRPC frontends require --grpc-protocol openengine or serve_engine."
                 )
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
@@ -1858,12 +1898,12 @@ def serve(
                 allow_request_chat_template
                 if allow_request_chat_template else None,
                 "internal_request_auth_key":
-                internal_disagg_auth_key
-                if grpc_protocol != "openengine" else None,
+                internal_disagg_auth_key if grpc_protocol
+                not in ("openengine", "serve_engine") else None,
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                server_role,
+                server_role if grpc_protocol != "serve_engine" else None,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -1886,6 +1926,23 @@ def serve(
                                   port,
                                   llm_args,
                                   served_model_name=served_model_name)
+            elif grpc_protocol == "serve_engine":
+                try:
+                    from tensorrt_llm.grpc.serve_engine.server import \
+                        launch_serve_engine_server
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import serve_engine v1 support: {error}. "
+                        "Restore the required gRPC runtime with `python -m pip "
+                        "install \"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\"`.") from error
+
+                with _provision_kv_cache_pool(llm_args, owns_engine=True):
+                    launch_serve_engine_server(
+                        host,
+                        port,
+                        llm_args,
+                        served_model_name=served_model_name)
             else:
                 try:
                     from tensorrt_llm.grpc.openengine.server import \
@@ -1915,6 +1972,45 @@ def serve(
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key,
                         host_impl=openengine_host_impl)
+        elif engine_endpoint is not None:
+            if server_role not in (None, ServerRole.CONTEXT,
+                                   ServerRole.GENERATION):
+                raise click.UsageError(
+                    "--engine-endpoint serves --server_role CONTEXT or "
+                    f"GENERATION only, got {server_role.name}")
+            try:
+                from tensorrt_llm.serve.engine_client.multi_frontend import \
+                    FrontendLaunchConfig as ServeEngineFrontendLaunchConfig
+                from tensorrt_llm.serve.engine_client.multi_frontend import \
+                    launch_frontends as launch_serve_engine_frontends
+            except ImportError as error:
+                raise click.ClickException(
+                    f"Failed to import the serve_engine v1 client: {error}. "
+                    "Restore its runtime with `python -m pip install "
+                    "\"grpcio>=1.73.1,<2\" "
+                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                    "\"protobuf>=5.27.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                ) from error
+            launch_serve_engine_frontends(
+                ServeEngineFrontendLaunchConfig(
+                    host=host,
+                    port=port,
+                    llm_args=llm_args,
+                    endpoint=engine_endpoint,
+                    tool_parser=tool_parser,
+                    middleware=middleware,
+                    chat_template=chat_template,
+                    served_model_name=served_model_name,
+                    allow_request_chat_template=allow_request_chat_template,
+                    multimodal_server_config=multimodal_server_config,
+                    num_input_processor_workers=num_input_processor_workers,
+                    num_media_load_workers=num_media_load_workers,
+                    ready_timeout=engine_ready_timeout,
+                    control_timeout=engine_control_timeout,
+                    report_addr=report_addr,
+                    server_role=server_role,
+                    disagg_cluster_config=disagg_cluster_config,
+                    internal_disagg_auth_key=internal_disagg_auth_key))
         elif openengine_endpoint is not None:
             if server_role not in (None, ServerRole.CONTEXT,
                                    ServerRole.GENERATION):
@@ -2004,6 +2100,9 @@ def serve(
         if grpc:
             raise click.UsageError(
                 "--grpc is not supported by the VisualGen server")
+        if engine_endpoint is not None:
+            raise click.UsageError(
+                "--engine-endpoint is not supported by the VisualGen server")
         if openengine_endpoint is not None:
             raise click.UsageError(
                 "--openengine-endpoint is not supported by the VisualGen server"

@@ -1,0 +1,565 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end gRPC tests for ControlService (all 13 RPCs) and grpc.health.v1 (P-1)."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import grpc
+import pytest
+from conftest import FakeLLM, run_async
+from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.grpc.serve_engine.server import ServeEngineServer
+
+
+def test_control_service_info_health_load_kv_stats_transceiver() -> None:
+    async def _run() -> None:
+        now_ns = time.time_ns()
+        llm = FakeLLM(
+            enable_attention_dp=True,
+            tp=2,
+            per_dp_ranks=[
+                {
+                    "rank": 0,
+                    "runningRequests": 1,
+                    "queuedRequests": 0,
+                    "usedKvBlocks": 40,
+                    "totalKvBlocks": 512,
+                    "runningTokens": 128,
+                    "waitingTokens": 0,
+                    "timestampUnixNanos": now_ns,
+                },
+                {
+                    "rank": 1,
+                    "runningRequests": 2,
+                    "queuedRequests": 1,
+                    "usedKvBlocks": 60,
+                    "totalKvBlocks": 512,
+                    "runningTokens": 256,
+                    "waitingTokens": 32,
+                    "timestampUnixNanos": now_ns,
+                },
+            ],
+        )
+        kv_sources = [
+            pb.capabilities_pb2.KvEventSourceInfo(
+                transport="zmq",
+                encoding="msgpack",
+                schema_version=1,
+                endpoint="tcp://127.0.0.1:5557",
+                topic="kv",
+                dp_rank=0,
+            )
+        ]
+        server = ServeEngineServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "model-a",
+            instance_id="ctx-01",
+            kv_event_sources=kv_sources,
+            diag_info={"host_arch": "x86_64"},
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+
+                # CTL-01 GetInfo
+                info = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert info.server.version.major == 1
+                assert info.server.version.minor == 1
+                assert info.capabilities.model.name == "model-a"
+                assert info.capabilities.disagg.instance_id == "ctx-01"
+                assert info.capabilities.mm.image_routing_version == 1  # P-3
+                assert len(info.capabilities.kv.events.sources) == 1  # P-4
+                assert info.server.startup_metrics_ms["model_load_ms"] == pytest.approx(123.4)
+                assert info.diag.ext_namespace == "diag"
+
+                # CTL-02 Health (without and with 1-token internal probe)
+                h1 = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h1.state == pb.control_pb2.HEALTH_STATE_SERVING
+                check_names = {c.name for c in h1.checks}
+                assert {"executor_loop", "adapter", "transceiver"} <= check_names
+
+                h2 = await ctl.Health(pb.control_pb2.HealthRequest(probe=True))
+                assert h2.state == pb.control_pb2.HEALTH_STATE_SERVING
+                assert any(c.name == "inference_probe" and c.ok for c in h2.checks)
+
+                # CTL-03 GetLoad (v1.1 P-2 sampled_at_unix_nanos + per_dp_rank)
+                load = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert load.HasField("sampled_at_unix_nanos")
+                assert load.sampled_at_unix_nanos > 0
+                assert load.kv_blocks_used == 128
+                assert load.kv_blocks_total == 1024
+                assert len(load.per_dp_rank) == 2
+                assert load.per_dp_rank[0].dp_rank == 0
+                assert load.per_dp_rank[0].HasField("sampled_at_unix_nanos")
+                assert load.per_dp_rank[1].dp_rank == 1
+                assert load.per_dp_rank[1].running_requests == 2
+
+                # CTL-04 GetKvCapacity
+                kv_cap = await ctl.GetKvCapacity(pb.control_pb2.GetKvCapacityRequest())
+                assert kv_cap.max_blocks == 1024
+                assert kv_cap.tokens_per_block == 32
+                assert kv_cap.max_tokens == 1024 * 32
+                assert kv_cap.host_blocks == 256
+
+                # CTL-05 GetIterationStats
+                llm._iter_stats_queue.extend(
+                    [
+                        {
+                            "iter": 10,
+                            "iterLatencyMS": 3.5,
+                            "numActiveRequests": 2,
+                            "kvCacheStats": {"maxNumBlocks": 1024, "usedNumBlocks": 100},
+                            "schedulerMode": "overlap",
+                        },
+                        {
+                            "iter": 11,
+                            "iterLatencyMS": 4.2,
+                            "numActiveRequests": 3,
+                            "requestStats": [
+                                {
+                                    "id": 1,
+                                    "stage": "generation_in_progress",
+                                    "numGeneratedTokens": 5,
+                                }
+                            ],
+                        },
+                    ]
+                )
+                st_all = await ctl.GetIterationStats(pb.control_pb2.GetIterationStatsRequest())
+                assert [s.iter for s in st_all.stats] == [10, 11]
+                assert st_all.stats[0].kv.used_num_blocks == 100
+                assert st_all.stats[1].request_stats[0].num_generated_tokens == 5
+
+                st_since = await ctl.GetIterationStats(
+                    pb.control_pb2.GetIterationStatsRequest(since_iter=10, max_count=5)
+                )
+                assert [s.iter for s in st_since.stats] == [11]
+
+                # CTL-09 GetTransceiverState
+                tr = await ctl.GetTransceiverState(pb.control_pb2.GetTransceiverStateRequest())
+                assert tr.state == b"\xde\xad\xbe\xef"
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_control_kv_events_pull_and_subscribe() -> None:
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        server = ServeEngineServer("127.0.0.1", 0, llm, "model-kv", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+
+                # Publish 2 KV events and verify SubscribeKvEvents (CTL-06) with from_event_id.
+                await server.control_servicer.publish_kv_events(
+                    [
+                        {
+                            "event_id": 1,
+                            "window_size": 0,
+                            "attention_dp_rank": 0,
+                            "data": {"type": "created", "num_blocks_per_cache_level": [1024]},
+                        },
+                        {
+                            "event_id": 2,
+                            "window_size": 0,
+                            "attention_dp_rank": 0,
+                            "data": {
+                                "type": "stored",
+                                "parent_hash": 0,
+                                "blocks": [
+                                    {
+                                        "block_hash": 999,
+                                        "tokens": [{"token_id": 10, "token_extra_id": 0}],
+                                        "cache_level": 0,
+                                        "priority": 35,
+                                        "mm_keys": [
+                                            {"hash": "aa" * 32, "uuid": "img-1", "start_offset": 0}
+                                        ],
+                                    }
+                                ],
+                            },
+                        },
+                    ]
+                )
+
+                # Subscribe starting after event_id=1 -> receives event 2, then dynamically event 3.
+                stream = ctl.SubscribeKvEvents(
+                    pb.control_pb2.SubscribeKvEventsRequest(from_event_id=1)
+                )
+                batch1 = await stream.read()
+                assert [e.event_id for e in batch1.events] == [2]
+                assert batch1.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_STORED
+                assert batch1.events[0].stored.blocks[0].mm_keys[0].uuid == "img-1"
+
+                async def _push_later() -> None:
+                    await asyncio.sleep(0.05)
+                    await server.control_servicer.publish_kv_events(
+                        [
+                            {
+                                "event_id": 3,
+                                "window_size": 0,
+                                "data": {"type": "removed", "block_hashes": [999]},
+                            }
+                        ]
+                    )
+
+                push_task = asyncio.create_task(_push_later())
+                batch2 = await stream.read()
+                await push_task
+                assert [e.event_id for e in batch2.events] == [3]
+                assert batch2.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_REMOVED
+                stream.cancel()
+
+                # CTL-07 GetKvEvents (unary pull)
+                pulled = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=2))
+                assert len(pulled.events) == 2
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_control_release_handoffs_default_unimplemented_and_custom_4_states() -> None:
+    async def _run() -> None:
+        # 1) Default trtllm-engine: supports_release = False -> UNIMPLEMENTED.
+        llm_default = FakeLLM(disagg_backend="nixl")
+        s1 = ServeEngineServer(
+            "127.0.0.1", 0, llm_default, "m1", instance_id="ctx-def", health_check_interval_s=0
+        )
+        await s1.start()
+        try:
+            async with grpc.aio.insecure_channel(s1.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.ReleaseHandoffs(
+                        pb.control_pb2.ReleaseHandoffsRequest(
+                            items=[
+                                pb.disagg_pb2.HandoffKey(
+                                    ctx_instance_id="ctx-def", disagg_request_id=1
+                                )
+                            ]
+                        )
+                    )
+                assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        finally:
+            await s1.stop()
+
+        # 2) Backend implementing release_handoffs -> supports_release = True + all 4 states.
+        def _release(keys):
+            return ["released", "not_found", "in_transfer", "pending_cancelled"]
+
+        llm_rel = FakeLLM(disagg_backend="nixl", release_handoffs_fn=_release)
+        s2 = ServeEngineServer(
+            "127.0.0.1", 0, llm_rel, "m2", instance_id="ctx-rel", health_check_interval_s=0
+        )
+        await s2.start()
+        try:
+            async with grpc.aio.insecure_channel(s2.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+                info = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert info.capabilities.disagg.supports_release is True
+
+                # Mismatched ctx_instance_id -> INVALID_ARGUMENT.
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.ReleaseHandoffs(
+                        pb.control_pb2.ReleaseHandoffsRequest(
+                            items=[
+                                pb.disagg_pb2.HandoffKey(
+                                    ctx_instance_id="wrong-inst", disagg_request_id=1
+                                )
+                            ]
+                        )
+                    )
+                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+                # Valid 4-state response.
+                resp = await ctl.ReleaseHandoffs(
+                    pb.control_pb2.ReleaseHandoffsRequest(
+                        items=[
+                            pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-rel", disagg_request_id=i)
+                            for i in (10, 11, 12, 13)
+                        ]
+                    )
+                )
+                assert [r.status for r in resp.results] == [
+                    pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+                    pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
+                    pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
+                    pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
+                ]
+        finally:
+            await s2.stop()
+
+    run_async(_run())
+
+
+def test_control_lora_lifecycle_and_conflict_already_exists() -> None:
+    async def _run() -> None:
+        llm = FakeLLM(lora_max=4)
+        server = ServeEngineServer("127.0.0.1", 0, llm, "m-lora", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+
+                r1 = await ctl.LoraLoad(
+                    pb.control_pb2.LoraLoadRequest(
+                        adapter=pb.common_pb2.LoraAdapterInfo(
+                            adapter_id=7,
+                            name="chat-lora",
+                            path="/loras/v1",
+                            format=pb.common_pb2.LORA_FORMAT_HF,
+                        )
+                    )
+                )
+                assert r1.adapter.adapter_id == 7
+
+                # Idempotent reload with identical path succeeds.
+                r1_dup = await ctl.LoraLoad(
+                    pb.control_pb2.LoraLoadRequest(
+                        adapter=pb.common_pb2.LoraAdapterInfo(
+                            adapter_id=7, name="chat-lora", path="/loras/v1"
+                        )
+                    )
+                )
+                assert r1_dup.adapter.adapter_id == 7
+
+                # Conflicting path for same adapter_id -> ALREADY_EXISTS.
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.LoraLoad(
+                        pb.control_pb2.LoraLoadRequest(
+                            adapter=pb.common_pb2.LoraAdapterInfo(
+                                adapter_id=7, name="chat-lora-2", path="/loras/v2"
+                            )
+                        )
+                    )
+                assert exc_info.value.code() == grpc.StatusCode.ALREADY_EXISTS
+
+                listed = await ctl.LoraList(pb.control_pb2.LoraListRequest())
+                assert [a.adapter_id for a in listed.adapters] == [7]
+
+                await ctl.LoraUnload(pb.control_pb2.LoraUnloadRequest(adapter_id=7))
+                listed2 = await ctl.LoraList(pb.control_pb2.LoraListRequest())
+                assert len(listed2.adapters) == 0
+
+                # Path binding persists even after unload (engine keeps weights under that id).
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.LoraLoad(
+                        pb.control_pb2.LoraLoadRequest(
+                            adapter=pb.common_pb2.LoraAdapterInfo(
+                                adapter_id=7, name="chat-lora-2", path="/loras/v2"
+                            )
+                        )
+                    )
+                assert exc_info.value.code() == grpc.StatusCode.ALREADY_EXISTS
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_control_admin_all_8_subcommands_and_cap19_gating() -> None:
+    async def _run() -> None:
+        # 1) All 8 Admin subcommands enabled -> all succeed.
+        llm_all = FakeLLM(enable_admin=True)
+        s_all = ServeEngineServer("127.0.0.1", 0, llm_all, "m-admin", health_check_interval_s=0)
+        await s_all.start()
+        try:
+            async with grpc.aio.insecure_channel(s_all.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        start_profile=pb.control_pb2.StartProfileCommand(
+                            output_dir="/tmp/prof", num_steps=5, start_step=1, activities=["cpu"]
+                        )
+                    )
+                )
+                assert r.message == "ok"
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
+                )
+                assert r.message == "ok"
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        sleep=pb.control_pb2.SleepCommand(tags=["kv_cache"])
+                    )
+                )
+                assert r.message == "ok"
+
+                ms = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        get_memory_status=pb.control_pb2.GetMemoryStatusCommand()
+                    )
+                )
+                assert ms.memory_status.state == pb.control_pb2.RUNTIME_MEMORY_STATE_PARKED
+                assert list(ms.memory_status.parked_tags) == ["kv_cache"]
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        wakeup=pb.control_pb2.WakeupCommand(tags=["kv_cache"])
+                    )
+                )
+                assert r.message == "ok"
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        update_weights=pb.control_pb2.UpdateWeightsCommand(
+                            weights={"w0": "handle0"}, finalize=False
+                        )
+                    )
+                )
+                assert r.message == "ok"
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        reset_prefix_cache=pb.control_pb2.ResetPrefixCacheCommand()
+                    )
+                )
+                assert r.message == "ok"
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        truncate_kv=pb.control_pb2.TruncateKvCommand(
+                            entries=[
+                                pb.control_pb2.TruncateKvEntry(
+                                    prefix_tokens=[1, 2, 3, 4], num_tokens_to_keep=2
+                                )
+                            ]
+                        )
+                    )
+                )
+                assert r.message == "ok"
+                assert [name for name, _ in llm_all.admin_log] == [
+                    "start_profile",
+                    "stop_profile",
+                    "sleep",
+                    "get_memory_status",
+                    "wakeup",
+                    "update_weights",
+                    "reset_prefix_cache",
+                    "truncate_kv",
+                ]
+        finally:
+            await s_all.stop()
+
+        # 2) Admin disabled via CAP-19 -> all 8 subcommands return UNIMPLEMENTED.
+        llm_none = FakeLLM(enable_admin=False)
+        s_none = ServeEngineServer("127.0.0.1", 0, llm_none, "m-noadmin", health_check_interval_s=0)
+        await s_none.start()
+        try:
+            async with grpc.aio.insecure_channel(s_none.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+                commands = [
+                    pb.control_pb2.AdminRequest(start_profile=pb.control_pb2.StartProfileCommand()),
+                    pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand()),
+                    pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand()),
+                    pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand()),
+                    pb.control_pb2.AdminRequest(
+                        update_weights=pb.control_pb2.UpdateWeightsCommand()
+                    ),
+                    pb.control_pb2.AdminRequest(
+                        reset_prefix_cache=pb.control_pb2.ResetPrefixCacheCommand()
+                    ),
+                    pb.control_pb2.AdminRequest(truncate_kv=pb.control_pb2.TruncateKvCommand()),
+                    pb.control_pb2.AdminRequest(
+                        get_memory_status=pb.control_pb2.GetMemoryStatusCommand()
+                    ),
+                ]
+                for req in commands:
+                    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                        await ctl.Admin(req)
+                    assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        finally:
+            await s_none.stop()
+
+    run_async(_run())
+
+
+def test_grpc_health_v1_four_service_names_mapping() -> None:
+    """Verify v1.1 P-1 grpc.health.v1.Health mapping across all HealthState values (Table 2-7)."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = ServeEngineServer("127.0.0.1", 0, llm, "m-health", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                hstub = health_pb2_grpc.HealthStub(ch)
+
+                async def _check_all() -> dict[str, int]:
+                    res = {}
+                    for svc in ("", "liveness", "readiness", "inference"):
+                        resp = await hstub.Check(health_pb2.HealthCheckRequest(service=svc))
+                        res[svc] = resp.status
+                    return res
+
+                S = health_pb2.HealthCheckResponse.SERVING
+                NS = health_pb2.HealthCheckResponse.NOT_SERVING
+
+                # SERVING: all 4 SERVING
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
+                assert await _check_all() == {"": S, "liveness": S, "readiness": S, "inference": S}
+
+                # DEGRADED: all 4 SERVING (Table 2-7)
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_DEGRADED)
+                assert await _check_all() == {"": S, "liveness": S, "readiness": S, "inference": S}
+
+                # STARTING: liveness SERVING, readiness/"",inference NOT_SERVING
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_STARTING)
+                assert await _check_all() == {
+                    "": NS,
+                    "liveness": S,
+                    "readiness": NS,
+                    "inference": NS,
+                }
+
+                # NOT_SERVING: liveness SERVING, readiness/"",inference NOT_SERVING
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+                assert await _check_all() == {
+                    "": NS,
+                    "liveness": S,
+                    "readiness": NS,
+                    "inference": NS,
+                }
+
+                # DEAD (sticky): all 4 NOT_SERVING
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+                assert await _check_all() == {
+                    "": NS,
+                    "liveness": NS,
+                    "readiness": NS,
+                    "inference": NS,
+                }
+
+                # Sticky check: cannot recover from DEAD back to SERVING
+                await server.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
+                assert await _check_all() == {
+                    "": NS,
+                    "liveness": NS,
+                    "readiness": NS,
+                    "inference": NS,
+                }
+
+                # Unknown service -> NOT_FOUND
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await hstub.Check(health_pb2.HealthCheckRequest(service="does_not_exist"))
+                assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
+        finally:
+            await server.stop()
+
+    run_async(_run())

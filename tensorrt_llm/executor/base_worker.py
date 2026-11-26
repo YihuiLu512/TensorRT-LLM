@@ -1559,6 +1559,22 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                          "off").strip().lower() not in (
+                              "",
+                              "0",
+                              "off",
+                              "false",
+                          ):
+            from tensorrt_llm.executor.serve_engine_zmq.bridge import \
+                worker_publish_responses
+
+            if worker_publish_responses(
+                    self.worker,
+                    responses,
+                    enable_postproc=self.enable_postprocprocess_parallel,
+            ):
+                return
         postproc_batches = [
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)

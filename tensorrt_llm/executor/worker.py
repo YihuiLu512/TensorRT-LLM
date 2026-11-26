@@ -22,7 +22,7 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import zmq
 
@@ -359,7 +359,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 self.engine.wait_shutdown()
 
 
-def _incoming_requests(request_queue: IpcQueue):
+def _incoming_requests(request_queue: IpcQueue, worker: Any = None):
     """Yield the proxy's requests until its shutdown sentinel arrives.
 
     With TRTLLM_PROXY_BATCH_REQUESTS=1 the proxy sends a burst of requests as
@@ -367,7 +367,20 @@ def _incoming_requests(request_queue: IpcQueue):
     authenticated that message, and with it every payload inside.
     """
     while (msg := request_queue.get()) is not None:
-        if isinstance(msg, list):
+        if isinstance(
+                msg,
+                tuple) and len(msg) == 2 and msg[0] == "__serve_engine_raw__":
+            from tensorrt_llm.executor.serve_engine_zmq.bridge import \
+                worker_decode_raw_frame
+
+            items = worker_decode_raw_frame(msg[1],
+                                            request_queue.hmac_key,
+                                            worker=worker)
+            for item in items:
+                if item is None:
+                    return
+                yield item
+        elif isinstance(msg, list):
             for payload in msg:
                 yield pickle.loads(payload)  # nosec B301
         else:
@@ -527,6 +540,30 @@ def worker_main(
 
     def notify_proxy_threads_to_quit():
         # Signal the dispatcher thread in every frontend proxy to quit
+        use_se_zmq = os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                                    "off").strip().lower() not in (
+                                        "",
+                                        "0",
+                                        "off",
+                                        "false",
+                                    )
+        if use_se_zmq:
+            from tensorrt_llm.executor.serve_engine_zmq.bridge import (
+                dump_wire_stats_if_configured, send_shutdown_sentinel)
+
+            try:
+                if result_queue is not None:
+                    send_shutdown_sentinel(result_queue)
+                elif frontend_result_queues is not None:
+                    for fid, q in enumerate(frontend_result_queues):
+                        send_shutdown_sentinel(q, sub_tag=fid)
+                else:
+                    assert result_queues is not None
+                    for q in result_queues:
+                        q.put(None)
+            finally:
+                dump_wire_stats_if_configured()
+            return
         if result_queue is not None:
             result_queue.put(None)
         elif frontend_result_queues is not None:
@@ -650,7 +687,7 @@ def worker_main(
                     worker.engine.set_resource_governor_queue(
                         resource_governor_queue)
 
-                for req in _incoming_requests(request_queue):
+                for req in _incoming_requests(request_queue, worker=worker):
                     if isinstance(req, CancellingRequest):
                         worker.abort_request(req.id)
                     elif isinstance(req, StartProfileRequest):

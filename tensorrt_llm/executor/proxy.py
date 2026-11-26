@@ -247,6 +247,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
+        if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                          "off").strip().lower() == "strict":
+            # In strict serve_engine ZMQ mode, postprocessing runs on the frontend
+            # (or direct proxy detokenization) so rank0 streams raw serve_engine.v1
+            # columnar frames straight to the frontend result lane with zero pickle.
+            postproc_worker_config = PostprocWorkerConfig(
+                num_postprocess_workers=0,
+                postprocess_tokenizer_dir=postproc_worker_config.
+                postprocess_tokenizer_dir,
+                post_processor_hook=postproc_worker_config.post_processor_hook,
+            )
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -879,6 +890,18 @@ class GenerationExecutorProxy(GenerationExecutor):
         if (res := self.result_queue.get()) is None:
             return False  # shutdown the thread
 
+        if isinstance(
+                res,
+                tuple) and len(res) == 2 and res[0] == "__serve_engine_raw__":
+            from tensorrt_llm.executor.serve_engine_zmq.bridge import \
+                proxy_decode_raw_frame
+
+            fid = getattr(self, "_frontend_id", 0)
+            hmac_key = self.result_queue.queue.hmac_key
+            res = proxy_decode_raw_frame(res[1], hmac_key, frontend_id=fid)
+            if res is None:
+                return False
+
         async_queues = []
         event_loop = None
 
@@ -1195,6 +1218,19 @@ class GenerationExecutorProxy(GenerationExecutor):
         the request as it is now, and a request that cannot be pickled raises
         here.
         """
+        if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                          "off").strip().lower() not in (
+                              "",
+                              "0",
+                              "off",
+                              "false",
+                          ):
+            from tensorrt_llm.executor.serve_engine_zmq.bridge import \
+                proxy_send_request
+
+            fid = getattr(self, "_frontend_id", 0)
+            if proxy_send_request(self.request_queue, request, frontend_id=fid):
+                return
         if self._request_sender is None:
             self.request_queue.put(request)
         else:
@@ -1211,7 +1247,22 @@ class GenerationExecutorProxy(GenerationExecutor):
             send_sentinel = self._request_sender.close(
                 timeout=5.0, send_sentinel=send_sentinel)
         if send_sentinel:
-            self.request_queue.put_noblock(None, retry=4)
+            if os.environ.get("TLLM_SERVE_ENGINE_ZMQ",
+                              "off").strip().lower() not in (
+                                  "",
+                                  "0",
+                                  "off",
+                                  "false",
+                              ):
+                from tensorrt_llm.executor.serve_engine_zmq.bridge import (
+                    dump_wire_stats_if_configured, send_shutdown_sentinel)
+
+                try:
+                    send_shutdown_sentinel(self.request_queue)
+                finally:
+                    dump_wire_stats_if_configured()
+            else:
+                self.request_queue.put_noblock(None, retry=4)
 
     def _get_next_client_id(self) -> int:
         client_id = super()._get_next_client_id()

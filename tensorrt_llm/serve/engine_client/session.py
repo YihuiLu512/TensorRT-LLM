@@ -1,0 +1,913 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent bidirectional SessionService.Stream client with event-loop batching and backpressure."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import dataclasses
+import logging
+import os
+import socket
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import grpc
+
+from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+
+from .blobs import BlobClient
+from .capabilities import CapabilityCache
+from .errors import (
+    EngineProtocolError,
+    EngineRequestError,
+    EngineStartupError,
+    error_info_to_exception,
+)
+from .frame_decoder import DecodedRow, FrameDecoder
+
+__all__ = [
+    "RequestStream",
+    "SessionClient",
+    "SessionState",
+]
+
+logger = logging.getLogger(__name__)
+
+_END_SENTINEL = object()
+_DEFAULT_MAX_SUBMIT_BATCH = 256
+_DEFAULT_MAX_SUBMIT_BYTES = 16 << 20  # 16 MiB fallback if server reports 0
+_DEFAULT_PROGRESS_FRAMES = 8
+_DEFAULT_PROGRESS_MS = 250
+
+
+@dataclasses.dataclass
+class SessionState:
+    """Negotiated session metadata from SessionAccepted."""
+
+    session_id: int
+    version_major: int
+    version_minor: int
+    limits: Any
+    host_clock_ns: int
+    draining: bool = False
+    engine_dead: bool = False
+    closed: bool = False
+
+
+class RequestStream:
+    """Async iterator yielding DecodedRow objects for a single submitted handle."""
+
+    def __init__(
+        self,
+        session: SessionClient,
+        handle: int,
+        phase: int,
+    ) -> None:
+        self._session = session
+        self.handle = int(handle)
+        self.phase = int(phase)
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._accepted_future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.accepted = False
+        self.done = False
+        self.cancelled_by_client = False
+        self._terminal_error: BaseException | None = None
+
+    async def wait_accepted(self) -> None:
+        """Wait until SubmitAck confirms acceptance (or raises EngineRequestError if rejected)."""
+        await self._accepted_future
+
+    def _mark_accepted(self) -> None:
+        if not self.accepted:
+            self.accepted = True
+        if not self._accepted_future.done():
+            self._accepted_future.set_result(None)
+
+    def _mark_rejected(self, exc: EngineRequestError) -> None:
+        self.done = True
+        self._terminal_error = exc
+        if not self._accepted_future.done():
+            self._accepted_future.set_exception(exc)
+        self._queue.put_nowait(exc)
+
+    def _push_row(self, row: DecodedRow) -> None:
+        if not self.accepted:
+            self._mark_accepted()
+        if row.is_request_done:
+            self.done = True
+        self._queue.put_nowait(row)
+        if row.is_request_done:
+            self._queue.put_nowait(_END_SENTINEL)
+
+    def _fail(self, exc: BaseException) -> None:
+        if self.done:
+            return
+        self.done = True
+        self._terminal_error = exc
+        if not self._accepted_future.done():
+            self._accepted_future.set_exception(exc)
+        self._queue.put_nowait(exc)
+
+    def cancel(self, reason: int = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED) -> None:
+        """Request asynchronous cancellation via CancelBatch."""
+        if self.done:
+            return
+        self.cancelled_by_client = True
+        self._session.cancel(self.handle, reason=reason)
+
+    def __aiter__(self) -> RequestStream:
+        return self
+
+    async def __anext__(self) -> DecodedRow:
+        if self._terminal_error is not None and self._queue.empty():
+            raise StopAsyncIteration
+        item = await self._queue.get()
+        if item is _END_SENTINEL:
+            raise StopAsyncIteration
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class SessionClient:
+    """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance.
+
+    Features:
+    - Handshake: SessionOpen(v1.1) -> SessionAccepted(session_id, capabilities, limits, host_clock_ns).
+    - Same-event-loop-turn SubmitBatch coalescing (zero artificial timer delay), respecting
+      limits.max_submit_batch and limits.max_submit_bytes, piggybacking consumed_frame_seq.
+    - O1 ordering: SubmitAck (standalone or Frame.acks[]) applied before Frame rows; rejected
+      handles immediately wake awaiters with typed EngineRequestError.
+    - Frame decoding via FrameDecoder + handle routing + SessionNotice / IterationStats / LoraSetChanged.
+    - CancelBatch (single/batch handles or all) with CancelReason and piggybacked consumed_frame_seq.
+    - Progress reporting on any of the three SES-09 triggers: frame count, bytes, or timer fallback.
+    - Stream-loss handling: synthesizes phase-aware ENGINE_DEAD / SLOW_CONSUMER errors for all
+      inflight handles, supports health-aware reconnect.
+    """
+
+    def __init__(
+        self,
+        channel: grpc.aio.Channel,
+        *,
+        endpoint: str = "",
+        frontend_label: str | None = None,
+        capabilities: CapabilityCache | None = None,
+        blob_client: BlobClient | None = None,
+        tensor_delivery: Sequence[int] = (),
+        max_inline_tensor_bytes: int = 0,
+        want_iteration_stats: bool = False,
+        on_notice: Callable[[Any], None] | None = None,
+        on_iteration_stats: Callable[[Any], None] | None = None,
+        on_lora_set_changed: Callable[[Any], None] | None = None,
+        on_disconnect: Callable[[BaseException | None], None] | None = None,
+        resolve_tensors: bool = True,
+    ) -> None:
+        self._channel = channel
+        self._endpoint = endpoint
+        self._stub = pb.session_pb2_grpc.SessionServiceStub(channel)
+        self._frontend_label = frontend_label or f"{socket.gethostname()}:{os.getpid()}"
+        self._capabilities = capabilities if capabilities is not None else CapabilityCache()
+        self._blob_client = blob_client if blob_client is not None else BlobClient(channel)
+        self._decoder = FrameDecoder(self._blob_client)
+        self._tensor_delivery = list(tensor_delivery) or [
+            pb.common_pb2.TENSOR_DELIVERY_INLINE,
+            pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+        ]
+        self._max_inline_tensor_bytes = int(max_inline_tensor_bytes)
+        self._want_iteration_stats = bool(want_iteration_stats)
+        self._on_notice = on_notice
+        self._on_iteration_stats = on_iteration_stats
+        self._on_lora_set_changed = on_lora_set_changed
+        self._on_disconnect = on_disconnect
+        self._resolve_tensors = bool(resolve_tensors)
+
+        self._state: SessionState | None = None
+        self._call: Any = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._writer_task: asyncio.Task[None] | None = None
+        self._progress_task: asyncio.Task[None] | None = None
+
+        self._next_handle = 1
+        self._inflight: dict[int, RequestStream] = {}
+        # Pending SubmitBatch handle lists in FIFO order for O1 SubmitAck matching
+        self._pending_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
+        self._next_batch_seq = 1
+
+        # Outbound queues flushed on the same event-loop turn (no artificial batching timer)
+        self._pending_submits: collections.deque[tuple[Any, RequestStream]] = collections.deque()
+        self._pending_cancels: collections.deque[tuple[int, int]] = collections.deque()
+        self._pending_cancel_all: int | None = None
+        self._flush_event: asyncio.Event | None = None
+        self._flush_scheduled = False
+
+        # SES-09 flow-control tracking
+        self._local_consumed_frame_seq = 0
+        self._last_reported_frame_seq = 0
+        self._unreported_frame_bytes = 0
+        self._last_progress_report_time = 0.0
+        self._first_unreported_frame_time: float | None = None
+
+        self._closing = False
+        self._connected = False
+        self._last_error: BaseException | None = None
+        self._iteration_stats_buffer: collections.deque[Any] = collections.deque(maxlen=1024)
+
+    @property
+    def state(self) -> SessionState | None:
+        return self._state
+
+    @property
+    def session_id(self) -> int:
+        return self._state.session_id if self._state is not None else 0
+
+    @property
+    def limits(self) -> Any | None:
+        return self._state.limits if self._state is not None else None
+
+    @property
+    def capabilities(self) -> CapabilityCache:
+        return self._capabilities
+
+    @property
+    def blob_client(self) -> BlobClient:
+        return self._blob_client
+
+    @property
+    def connected(self) -> bool:
+        return self._connected and not self._closing
+
+    @property
+    def draining(self) -> bool:
+        return bool(self._state and self._state.draining)
+
+    @property
+    def engine_dead(self) -> bool:
+        return bool(self._state and self._state.engine_dead)
+
+    @property
+    def inflight_count(self) -> int:
+        return len(self._inflight)
+
+    @property
+    def consumed_frame_seq(self) -> int:
+        return self._local_consumed_frame_seq
+
+    @property
+    def reported_frame_seq(self) -> int:
+        return self._last_reported_frame_seq
+
+    def drain_iteration_stats(self) -> list[Any]:
+        """Drain buffered IterationStats received over the session stream."""
+        out = list(self._iteration_stats_buffer)
+        self._iteration_stats_buffer.clear()
+        return out
+
+    def allocate_handle(self) -> int:
+        """Allocate a session-unique uint64 handle."""
+        while self._next_handle in self._inflight:
+            self._next_handle += 1
+        h = self._next_handle
+        self._next_handle += 1
+        return h
+
+    # --- Handshake & lifecycle ------------------------------------------------
+
+    async def open(self, *, timeout: float = 30.0) -> SessionState:
+        """Open bidirectional SessionService.Stream and complete SessionOpen/SessionAccepted."""
+        if self._connected:
+            assert self._state is not None
+            return self._state
+
+        self._closing = False
+        self._last_error = None
+        self._flush_event = asyncio.Event()
+        self._flush_scheduled = False
+        self._pending_batches.clear()
+        self._next_batch_seq = 1
+        self._local_consumed_frame_seq = 0
+        self._last_reported_frame_seq = 0
+        self._unreported_frame_bytes = 0
+        self._first_unreported_frame_time = None
+        self._last_progress_report_time = time.monotonic()
+        self._decoder.clear_all()
+
+        call = self._stub.Stream()
+        self._call = call
+
+        open_msg = pb.session_pb2.ClientMessage(
+            open=pb.session_pb2.SessionOpen(
+                version=pb.common_pb2.ProtocolVersion(
+                    major=pb.PROTOCOL_MAJOR,
+                    minor=pb.PROTOCOL_MINOR,
+                ),
+                frontend_label=self._frontend_label,
+                want=pb.session_pb2.SessionPreferences(
+                    tensor_delivery=self._tensor_delivery,
+                    max_inline_tensor_bytes=self._max_inline_tensor_bytes,
+                    want_iteration_stats=self._want_iteration_stats,
+                ),
+            )
+        )
+        try:
+            await asyncio.wait_for(call.write(open_msg), timeout=timeout)
+            first = await asyncio.wait_for(call.read(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            call.cancel()
+            raise EngineStartupError(
+                f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}"
+            ) from exc
+        except grpc.aio.AioRpcError as exc:
+            raise EngineStartupError(
+                f"SessionOpen failed ({exc.code().name}): {exc.details()}"
+            ) from exc
+
+        if first is grpc.aio.EOF or first is None:
+            raise EngineStartupError("SessionService.Stream closed before SessionAccepted")
+        if first.WhichOneof("payload") != "accepted":
+            raise EngineProtocolError(
+                f"Expected SessionAccepted as first ServerMessage, got {first.WhichOneof('payload')!r}"
+            )
+
+        acc = first.accepted
+        if acc.version.major != pb.PROTOCOL_MAJOR:
+            call.cancel()
+            raise EngineStartupError(
+                f"Protocol major version mismatch: client={pb.PROTOCOL_MAJOR}, engine={acc.version.major}"
+            )
+
+        self._capabilities.update(acc.capabilities)
+        self._blob_client.set_session_id(acc.session_id)
+        self._state = SessionState(
+            session_id=int(acc.session_id),
+            version_major=int(acc.version.major),
+            version_minor=int(acc.version.minor),
+            limits=acc.limits,
+            host_clock_ns=int(acc.host_clock_ns),
+        )
+        self._connected = True
+        self._writer_task = asyncio.create_task(self._writer_loop(), name="se-session-writer")
+        self._reader_task = asyncio.create_task(self._reader_loop(), name="se-session-reader")
+        self._progress_task = asyncio.create_task(
+            self._progress_timer_loop(), name="se-session-progress"
+        )
+        return self._state
+
+    async def reconnect(
+        self,
+        *,
+        channel: grpc.aio.Channel | None = None,
+        timeout: float = 30.0,
+        max_attempts: int = 3,
+        backoff_s: float = 0.25,
+    ) -> SessionState:
+        """Close current broken stream and re-establish a fresh session handshake."""
+        await self.close(cancel_inflight=False)
+        if channel is not None:
+            self._channel = channel
+            self._stub = pb.session_pb2_grpc.SessionServiceStub(channel)
+            self._blob_client = BlobClient(channel)
+            self._decoder = FrameDecoder(self._blob_client)
+
+        last_exc: BaseException | None = None
+        for attempt in range(max(1, max_attempts)):
+            try:
+                return await self.open(timeout=timeout)
+            except BaseException as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(backoff_s * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    async def close(self, *, cancel_inflight: bool = True) -> None:
+        """Gracefully shut down the session stream, optionally sending CancelBatch(all=True)."""
+        if self._closing and not self._connected:
+            return
+        self._closing = True
+
+        if cancel_inflight and self._connected and self._call is not None and self._inflight:
+            try:
+                cancel_msg = pb.session_pb2.ClientMessage(
+                    cancel_batch=pb.session_pb2.CancelBatch(
+                        all=True,
+                        all_reason=pb.common_pb2.CANCEL_REASON_SHUTDOWN,
+                        consumed_frame_seq=self._local_consumed_frame_seq,
+                    )
+                )
+                await asyncio.wait_for(self._call.write(cancel_msg), timeout=1.0)
+            except Exception:
+                pass
+
+        self._connected = False
+        if self._state is not None:
+            self._state.closed = True
+
+        if self._flush_event is not None:
+            self._flush_event.set()
+
+        for task in (self._progress_task, self._writer_task, self._reader_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (self._progress_task, self._writer_task, self._reader_task):
+            if task is not None:
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._progress_task = None
+        self._writer_task = None
+        self._reader_task = None
+
+        if self._call is not None:
+            try:
+                await self._call.done_writing()
+            except Exception:
+                pass
+            try:
+                self._call.cancel()
+            except Exception:
+                pass
+            self._call = None
+
+        self._fail_all_inflight(
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            "Session stream closed",
+        )
+        self._decoder.clear_all()
+        self._blob_client.cleanup_shm()
+
+    # --- Submit & Cancel (same-turn event-loop batching) ----------------------
+
+    def submit(self, request: Any, *, validate: bool = True) -> RequestStream:
+        """Enqueue a Request for same-event-loop-turn SubmitBatch submission.
+
+        Raises ValueError synchronously on capability/limit violations before enqueueing.
+        """
+        if not self._connected or self._state is None:
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                "Session is not connected",
+                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            )
+        if self._state.engine_dead:
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                "Engine reported ENGINE_DEAD",
+                engine_fatal=True,
+            )
+        if self._state.draining:
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_DRAINING,
+                "Engine is draining and not accepting new requests",
+                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            )
+
+        if request.handle == 0:
+            request.handle = self.allocate_handle()
+        elif request.handle in self._inflight:
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
+                f"Handle {request.handle} is already inflight",
+            )
+
+        if validate:
+            max_req_bytes = int(self._state.limits.max_request_bytes) if self._state.limits else 0
+            self._capabilities.validate_request(request, max_request_bytes=max_req_bytes)
+
+        stream = RequestStream(self, request.handle, request.phase)
+        self._inflight[request.handle] = stream
+        self._pending_submits.append((request, stream))
+        self._schedule_flush()
+        return stream
+
+    def cancel(
+        self,
+        handle: int,
+        *,
+        reason: int = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+    ) -> None:
+        """Queue cancellation of one handle (batched in CancelBatch)."""
+        if not self._connected:
+            return
+        self._pending_cancels.append((int(handle), int(reason)))
+        self._schedule_flush()
+
+    def cancel_all(self, *, reason: int = pb.common_pb2.CANCEL_REASON_SHUTDOWN) -> None:
+        """Queue cancellation of all inflight handles in one CancelBatch(all=True)."""
+        if not self._connected:
+            return
+        self._pending_cancel_all = int(reason)
+        self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        """Wake writer at the end of the current event loop turn (no timer delay)."""
+        if self._flush_scheduled or self._flush_event is None:
+            return
+        self._flush_scheduled = True
+        loop = asyncio.get_running_loop()
+        loop.call_soon(self._trigger_flush_event)
+
+    def _trigger_flush_event(self) -> None:
+        self._flush_scheduled = False
+        if self._flush_event is not None:
+            self._flush_event.set()
+
+    # --- Writer loop ----------------------------------------------------------
+
+    def _take_consumed_seq_for_piggyback(self) -> int:
+        if self._local_consumed_frame_seq > self._last_reported_frame_seq:
+            self._last_reported_frame_seq = self._local_consumed_frame_seq
+            self._unreported_frame_bytes = 0
+            self._first_unreported_frame_time = None
+            self._last_progress_report_time = time.monotonic()
+            return self._local_consumed_frame_seq
+        return self._local_consumed_frame_seq
+
+    def _max_submit_batch(self) -> int:
+        if self._state and self._state.limits and self._state.limits.max_submit_batch > 0:
+            return int(self._state.limits.max_submit_batch)
+        return _DEFAULT_MAX_SUBMIT_BATCH
+
+    def _max_submit_bytes(self) -> int:
+        if self._state and self._state.limits and self._state.limits.max_submit_bytes > 0:
+            return int(self._state.limits.max_submit_bytes)
+        return _DEFAULT_MAX_SUBMIT_BYTES
+
+    def _needs_standalone_progress(self) -> bool:
+        """SES-09 three sufficient triggers for standalone Progress."""
+        if self._local_consumed_frame_seq <= self._last_reported_frame_seq:
+            return False
+        limits = self._state.limits if self._state else None
+
+        # Trigger 1: frame count
+        interval_frames = (
+            int(limits.progress_interval_frames)
+            if (limits and limits.progress_interval_frames > 0)
+            else _DEFAULT_PROGRESS_FRAMES
+        )
+        if self._local_consumed_frame_seq - self._last_reported_frame_seq >= interval_frames:
+            return True
+
+        # Trigger 2: consumed bytes threshold
+        byte_thresholds: list[int] = []
+        if limits:
+            if limits.session_soft_unconsumed_bytes > 0:
+                byte_thresholds.append(max(1, int(limits.session_soft_unconsumed_bytes) // 4))
+            if limits.merge_unconsumed_bytes > 0:
+                byte_thresholds.append(max(1, int(limits.merge_unconsumed_bytes) // 2))
+        if byte_thresholds and self._unreported_frame_bytes >= min(byte_thresholds):
+            return True
+
+        # Trigger 3: timer fallback
+        interval_ms = self._progress_interval_ms()
+        now = time.monotonic()
+        anchor = (
+            self._first_unreported_frame_time
+            if self._first_unreported_frame_time is not None
+            else self._last_progress_report_time
+        )
+        if (now - anchor) * 1000.0 >= interval_ms:
+            return True
+        return False
+
+    def _progress_interval_ms(self) -> int:
+        limits = self._state.limits if self._state else None
+        if limits:
+            if limits.progress_interval_ms > 0:
+                return int(limits.progress_interval_ms)
+            if limits.session_stall_timeout_ms > 0:
+                return max(1, int(limits.session_stall_timeout_ms) // 4)
+        return _DEFAULT_PROGRESS_MS
+
+    async def _writer_loop(self) -> None:
+        assert self._flush_event is not None
+        try:
+            while self._connected and not self._closing:
+                await self._flush_event.wait()
+                self._flush_event.clear()
+                if not self._connected or self._closing or self._call is None:
+                    break
+
+                # Drain all pending submits into one or more SubmitBatch messages
+                wrote_any = False
+                max_batch = self._max_submit_batch()
+                max_bytes = self._max_submit_bytes()
+
+                while self._pending_submits:
+                    batch_reqs: list[Any] = []
+                    batch_handles: list[int] = []
+                    cur_bytes = 16  # framing overhead margin
+                    while self._pending_submits and len(batch_reqs) < max_batch:
+                        req, _stream = self._pending_submits[0]
+                        rbytes = req.ByteSize() + 8
+                        if batch_reqs and cur_bytes + rbytes > max_bytes:
+                            break
+                        self._pending_submits.popleft()
+                        batch_reqs.append(req)
+                        batch_handles.append(int(req.handle))
+                        cur_bytes += rbytes
+
+                    batch_seq = self._next_batch_seq
+                    self._next_batch_seq += 1
+                    self._pending_batches.append((batch_seq, batch_handles))
+                    consumed = self._take_consumed_seq_for_piggyback()
+                    msg = pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=batch_reqs,
+                            consumed_frame_seq=consumed,
+                        )
+                    )
+                    await self._call.write(msg)
+                    wrote_any = True
+
+                # Drain pending cancels into a single CancelBatch
+                if self._pending_cancel_all is not None or self._pending_cancels:
+                    consumed = self._take_consumed_seq_for_piggyback()
+                    if self._pending_cancel_all is not None:
+                        all_reason = self._pending_cancel_all
+                        self._pending_cancel_all = None
+                        self._pending_cancels.clear()
+                        cb = pb.session_pb2.CancelBatch(
+                            all=True,
+                            all_reason=all_reason,
+                            consumed_frame_seq=consumed,
+                        )
+                    else:
+                        items = []
+                        while self._pending_cancels:
+                            h, r = self._pending_cancels.popleft()
+                            items.append(pb.session_pb2.CancelItem(handle=h, reason=r))
+                        cb = pb.session_pb2.CancelBatch(
+                            cancels=items,
+                            consumed_frame_seq=consumed,
+                        )
+                    await self._call.write(pb.session_pb2.ClientMessage(cancel_batch=cb))
+                    wrote_any = True
+
+                # Standalone Progress if nothing else piggybacked it and a trigger fired
+                if not wrote_any and self._needs_standalone_progress():
+                    consumed = self._take_consumed_seq_for_piggyback()
+                    await self._call.write(
+                        pb.session_pb2.ClientMessage(
+                            progress=pb.session_pb2.Progress(consumed_frame_seq=consumed)
+                        )
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("SessionClient writer loop ended with error: %r", exc)
+            self._handle_stream_broken(exc)
+
+    async def _progress_timer_loop(self) -> None:
+        try:
+            while self._connected and not self._closing:
+                interval_s = max(0.005, self._progress_interval_ms() / 1000.0)
+                await asyncio.sleep(min(interval_s, max(0.005, interval_s / 2.0)))
+                if self._needs_standalone_progress() and self._flush_event is not None:
+                    self._flush_event.set()
+        except asyncio.CancelledError:
+            raise
+
+    # --- Reader loop & O1 Ack/Frame dispatch ----------------------------------
+
+    async def _reader_loop(self) -> None:
+        assert self._call is not None
+        try:
+            while self._connected and not self._closing:
+                msg = await self._call.read()
+                if msg is grpc.aio.EOF or msg is None:
+                    if not self._closing:
+                        self._handle_stream_broken(None)
+                    return
+                await self._dispatch_server_message(msg)
+        except asyncio.CancelledError:
+            raise
+        except grpc.aio.AioRpcError as exc:
+            if not self._closing:
+                self._handle_stream_broken(exc)
+        except Exception as exc:
+            if not self._closing:
+                self._handle_stream_broken(exc)
+
+    async def _dispatch_server_message(self, msg: Any) -> None:
+        kind = msg.WhichOneof("payload")
+        if kind == "submit_ack":
+            self._apply_submit_ack(msg.submit_ack)
+        elif kind == "frame":
+            await self._apply_frame(msg.frame)
+        elif kind == "notice":
+            self._apply_notice(msg.notice)
+        elif kind == "iteration_stats":
+            self._apply_iteration_stats(msg.iteration_stats)
+        elif kind == "lora_set_changed":
+            self._apply_lora_set_changed(msg.lora_set_changed)
+        elif kind == "accepted":
+            raise EngineProtocolError("Duplicate SessionAccepted received on open stream")
+
+    def _apply_submit_ack(self, ack: Any) -> None:
+        """Apply O1 SubmitAck: reject listed handles immediately, mark remaining accepted."""
+        rejected_by_handle: dict[int, Any] = {}
+        for rej in ack.rejected:
+            rejected_by_handle[int(rej.handle)] = rej.error
+
+        batch_handles: list[int] | None = None
+        if self._pending_batches:
+            expected_seq, handles = self._pending_batches[0]
+            if ack.batch_seq == 0 or ack.batch_seq == expected_seq:
+                self._pending_batches.popleft()
+                batch_handles = handles
+            else:
+                # Match by batch_seq if server skipped or re-indexed
+                for idx, (bseq, bhandles) in enumerate(self._pending_batches):
+                    if bseq == ack.batch_seq:
+                        del self._pending_batches[idx]
+                        batch_handles = bhandles
+                        break
+
+        if batch_handles is not None:
+            for handle in batch_handles:
+                stream = self._inflight.get(handle)
+                if stream is None:
+                    continue
+                err_info = rejected_by_handle.pop(handle, None)
+                if err_info is not None:
+                    self._inflight.pop(handle, None)
+                    self._decoder.clear_handle(handle)
+                    exc = error_info_to_exception(
+                        err_info,
+                        target=self._endpoint,
+                        phase=stream.phase,
+                        accepted=False,
+                    )
+                    stream._mark_rejected(exc)
+                else:
+                    stream._mark_accepted()
+
+        # Any remaining rejected handles not matched via FIFO batch list
+        for handle, err_info in rejected_by_handle.items():
+            stream = self._inflight.pop(handle, None)
+            self._decoder.clear_handle(handle)
+            if stream is not None:
+                exc = error_info_to_exception(
+                    err_info,
+                    target=self._endpoint,
+                    phase=stream.phase,
+                    accepted=False,
+                )
+                stream._mark_rejected(exc)
+
+    async def _apply_frame(self, frame: Any) -> None:
+        # O1: Apply piggybacked acks BEFORE frame rows.
+        for ack in frame.acks:
+            self._apply_submit_ack(ack)
+
+        # Decode columnar rows and route by handle.
+        decoded_rows = await self._decoder.decode(frame, resolve_tensors=self._resolve_tensors)
+        for row in decoded_rows:
+            stream = self._inflight.get(row.handle)
+            if stream is None:
+                continue
+            if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
+                self._inflight.pop(row.handle, None)
+                self._decoder.clear_handle(row.handle)
+                if row.error is not None:
+                    exc = error_info_to_exception(
+                        row.error,
+                        target=self._endpoint,
+                        phase=stream.phase,
+                        accepted=True,
+                    )
+                else:
+                    exc = EngineRequestError(
+                        pb.common_pb2.ERROR_CODE_INTERNAL,
+                        "Engine returned FINISH_REASON_ERROR without ErrorInfo",
+                    )
+                stream._fail(exc)
+                continue
+            if row.is_request_done:
+                self._inflight.pop(row.handle, None)
+            stream._push_row(row)
+
+        # Non-barrier piggybacked notifications (applied after frame rows per output.proto).
+        for delta in frame.lora_set_changed:
+            self._apply_lora_set_changed(delta)
+        for stat in frame.iteration_stats:
+            self._apply_iteration_stats(stat)
+
+        # Advance SES-09 consumed_frame_seq and evaluate Progress triggers.
+        fseq = int(frame.frame_seq)
+        if fseq > self._local_consumed_frame_seq:
+            self._local_consumed_frame_seq = fseq
+            if self._first_unreported_frame_time is None:
+                self._first_unreported_frame_time = time.monotonic()
+            self._unreported_frame_bytes += frame.ByteSize()
+            if self._needs_standalone_progress() and self._flush_event is not None:
+                self._flush_event.set()
+
+    def _apply_notice(self, notice: Any) -> None:
+        kind = int(notice.kind)
+        if kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING:
+            if self._state is not None:
+                self._state.draining = True
+        elif kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD:
+            if self._state is not None:
+                self._state.engine_dead = True
+            self._fail_all_inflight(
+                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                notice.message or "Engine reported ENGINE_DEAD",
+                engine_fatal=True,
+            )
+        elif kind == pb.session_pb2.SESSION_NOTICE_KIND_CAPABILITIES_CHANGED:
+            if notice.HasField("capabilities"):
+                self._capabilities.update(notice.capabilities)
+        if self._on_notice is not None:
+            try:
+                self._on_notice(notice)
+            except Exception as exc:
+                logger.warning("on_notice callback failed: %r", exc)
+
+    def _apply_iteration_stats(self, stat: Any) -> None:
+        self._iteration_stats_buffer.append(stat)
+        if self._on_iteration_stats is not None:
+            try:
+                self._on_iteration_stats(stat)
+            except Exception as exc:
+                logger.warning("on_iteration_stats callback failed: %r", exc)
+
+    def _apply_lora_set_changed(self, delta: Any) -> None:
+        self._capabilities.apply_lora_set_changed(delta)
+        if self._on_lora_set_changed is not None:
+            try:
+                self._on_lora_set_changed(delta)
+            except Exception as exc:
+                logger.warning("on_lora_set_changed callback failed: %r", exc)
+
+    def _handle_stream_broken(self, exc: BaseException | None) -> None:
+        """Synthesize SLOW_CONSUMER or ENGINE_DEAD terminal errors for all inflight handles."""
+        was_connected = self._connected
+        self._connected = False
+        self._last_error = exc
+        if self._state is not None:
+            self._state.closed = True
+
+        # Per session.proto / FC-20: gRPC UNAVAILABLE with slow-consumer detail -> SLOW_CONSUMER;
+        # otherwise ENGINE_DEAD.
+        err_code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+        detail = "Session stream terminated unexpectedly"
+        if isinstance(exc, grpc.aio.AioRpcError):
+            rpc_code = exc.code()
+            rpc_detail = exc.details() or rpc_code.name
+            if rpc_code == grpc.StatusCode.UNAVAILABLE and (
+                "slow" in rpc_detail.lower() or "consumer" in rpc_detail.lower()
+            ):
+                err_code = pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+                detail = f"Session closed by engine as slow consumer: {rpc_detail}"
+            else:
+                detail = f"Session stream disconnected ({rpc_code.name}): {rpc_detail}"
+        elif exc is not None:
+            detail = f"Session stream error: {exc}"
+
+        self._fail_all_inflight(
+            err_code, detail, engine_fatal=(err_code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD)
+        )
+        if self._flush_event is not None:
+            self._flush_event.set()
+        if was_connected and self._on_disconnect is not None:
+            try:
+                self._on_disconnect(exc)
+            except Exception as cb_exc:
+                logger.warning("on_disconnect callback failed: %r", cb_exc)
+
+    def _fail_all_inflight(
+        self,
+        code: int,
+        message: str,
+        *,
+        engine_fatal: bool = False,
+    ) -> None:
+        # Flush pending submits that never got written too
+        while self._pending_submits:
+            _req, stream = self._pending_submits.popleft()
+            self._inflight.setdefault(stream.handle, stream)
+        self._pending_batches.clear()
+
+        for handle, stream in list(self._inflight.items()):
+            self._inflight.pop(handle, None)
+            self._decoder.clear_handle(handle)
+            # Apply §3.13 phase-aware RetryScope rules on synthesized disconnect errors
+            if stream.phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                retry_scope = pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+            elif stream.phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+                retry_scope = pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+            else:
+                retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+            err = EngineRequestError(
+                code=code,
+                message=message,
+                retry_scope=retry_scope,
+                engine_fatal=engine_fatal,
+            )
+            stream._fail(err)

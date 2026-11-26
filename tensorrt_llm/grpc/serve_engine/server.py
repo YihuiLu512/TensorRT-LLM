@@ -1,0 +1,381 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""ServeEngineServer (grpc.aio) and launch_serve_engine_server entry point for Protocol-1 (v1.1)."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import ipaddress
+import logging
+import os
+import signal
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+import grpc
+from grpc_health.v1 import health_pb2_grpc
+
+from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+
+from .blob_store import (
+    DEFAULT_BLOB_TTL_MS,
+    DEFAULT_CHUNK_BYTES,
+    DEFAULT_HOST_BLOB_QUOTA_BYTES,
+    DEFAULT_SESSION_BLOB_QUOTA_BYTES,
+    BlobServiceServicer,
+    BlobStore,
+)
+from .capabilities import CapabilitiesBuilder
+from .control_servicer import ControlServiceServicer, LoraRegistry
+from .health import ServeEngineHealthServicer
+from .session_servicer import SessionServiceServicer
+
+logger = logging.getLogger(__name__)
+
+_MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_HEALTH_CHECK_INTERVAL_SECONDS = 1.0
+
+_SERVER_OPTIONS: list[tuple[str, int]] = [
+    ("grpc.max_receive_message_length", _MAX_MESSAGE_BYTES),
+    ("grpc.max_send_message_length", _MAX_MESSAGE_BYTES),
+    ("grpc.keepalive_time_ms", 30_000),
+    ("grpc.keepalive_timeout_ms", 10_000),
+    ("grpc.keepalive_permit_without_calls", 1),
+    ("grpc.http2.max_pings_without_data", 0),
+    ("grpc.http2.min_ping_interval_without_data_ms", 10_000),
+]
+
+
+def _format_host_port(host: str, port: int) -> str:
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        host = f"[{host}]"
+    return f"{host}:{port}"
+
+
+def _is_loopback(host: str) -> bool:
+    cleaned = host.strip("[]")
+    if not cleaned or cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+class ServeEngineServer:
+    """Async grpc.aio server exposing Protocol-1 (trtllm.serve_engine.v1 v1.1).
+
+    Registers four services on one port:
+      1. ``trtllm.serve_engine.v1.SessionService`` (Stream bidirectional stream)
+      2. ``trtllm.serve_engine.v1.ControlService`` (13 RPCs)
+      3. ``trtllm.serve_engine.v1.BlobService`` (3 RPCs)
+      4. ``grpc.health.v1.Health`` (v1.1 P-1: "", "liveness", "readiness", "inference")
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        llm: Any,
+        model: str = "",
+        *,
+        served_names: Sequence[str] = (),
+        instance_id: str | None = None,
+        engine_name: str = "trtllm-pytorch",
+        engine_build: str = "",
+        host_build: str = "",
+        limits_overrides: Mapping[str, int] | None = None,
+        session_blob_quota_bytes: int = DEFAULT_SESSION_BLOB_QUOTA_BYTES,
+        host_blob_quota_bytes: int = DEFAULT_HOST_BLOB_QUOTA_BYTES,
+        blob_ttl_ms: int = DEFAULT_BLOB_TTL_MS,
+        blob_chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        enable_shm: bool = True,
+        enable_cuda_ipc: bool = False,
+        validate_lora_paths: bool = False,
+        registered_logits_processors: Sequence[str] = (),
+        logits_processor_registry: Mapping[str, Callable[..., Any]] | None = None,
+        additional_outputs: Sequence[Any] = (),
+        extension_namespaces: Sequence[Any] = (),
+        kv_event_sources: Sequence[Any] = (),
+        admin_capabilities: Mapping[str, bool] | None = None,
+        startup_metrics_ms: dict[str, float] | None = None,
+        diag_info: dict[str, Any] | None = None,
+        health_check_interval_s: float = _HEALTH_CHECK_INTERVAL_SECONDS,
+        server_options: Sequence[tuple[str, Any]] | None = None,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self._llm = llm
+        self._model = model
+        self._health_check_interval_s = float(health_check_interval_s)
+        self._started_at_unix_ms = int(time.time() * 1000)
+        self._stopping = False
+        self._health_task: asyncio.Task[Any] | None = None
+
+        self._instance_id = (
+            instance_id
+            if instance_id is not None
+            else str(getattr(llm, "llm_id", "") or f"trtllm-{uuid.uuid4().hex[:12]}")
+        )
+
+        # Shared BlobStore
+        self._blob_store = BlobStore(
+            session_quota_bytes=session_blob_quota_bytes,
+            host_quota_bytes=host_blob_quota_bytes,
+            blob_ttl_ms=blob_ttl_ms,
+            chunk_bytes=blob_chunk_bytes,
+        )
+
+        # Optional LoRA registry (enabled when lora_config is configured on llm.args)
+        lora_cfg = getattr(getattr(llm, "args", None), "lora_config", None)
+        if lora_cfg is not None:
+            max_loras = int(getattr(lora_cfg, "max_loras", 0) or 0)
+            self._lora_registry: LoraRegistry | None = LoraRegistry(
+                max_loras=max_loras,
+                validate_path_exists=validate_lora_paths,
+            )
+        else:
+            self._lora_registry = None
+
+        # Build CAP-01..CAP-21 snapshot
+        self._capabilities = CapabilitiesBuilder(
+            llm,
+            model_name=model,
+            served_names=served_names,
+            instance_id=self._instance_id,
+            engine_name=engine_name,
+            engine_build=engine_build,
+            loaded_loras=self._lora_registry.list_adapters() if self._lora_registry else (),
+            registered_logits_processors=registered_logits_processors,
+            additional_outputs=additional_outputs,
+            extension_namespaces=extension_namespaces,
+            kv_event_sources=kv_event_sources,
+            blob_store=self._blob_store,
+            enable_shm=enable_shm,
+            enable_cuda_ipc=enable_cuda_ipc,
+            admin_capabilities=admin_capabilities,
+        ).build()
+
+        # Servicers
+        self._health = ServeEngineHealthServicer(initial_state=pb.control_pb2.HEALTH_STATE_STARTING)
+        self._session = SessionServiceServicer(
+            llm,
+            capabilities=self._capabilities,
+            blob_store=self._blob_store,
+            lora_registry=self._lora_registry,
+            limits_overrides=limits_overrides,
+            logits_processor_registry=logits_processor_registry,
+            on_engine_dead=self._on_engine_dead_cb,
+        )
+        self._control = ControlServiceServicer(
+            llm,
+            session_servicer=self._session,
+            health_servicer=self._health,
+            lora_registry=self._lora_registry,
+            host_build=host_build or "trtllm-serve-engine-py",
+            started_at_unix_ms=self._started_at_unix_ms,
+            startup_metrics_ms=startup_metrics_ms,
+            diag_info=diag_info,
+        )
+        self._blob_servicer = BlobServiceServicer(self._blob_store)
+
+        options = list(server_options if server_options is not None else _SERVER_OPTIONS)
+        self._server = grpc.aio.server(options=options)
+        pb.session_pb2_grpc.add_SessionServiceServicer_to_server(self._session, self._server)
+        pb.control_pb2_grpc.add_ControlServiceServicer_to_server(self._control, self._server)
+        pb.control_pb2_grpc.add_BlobServiceServicer_to_server(self._blob_servicer, self._server)
+        health_pb2_grpc.add_HealthServicer_to_server(self._health, self._server)
+
+        bind_addr = _format_host_port(self.host, self.port)
+        if not _is_loopback(self.host):
+            logger.warning(
+                "ServeEngineServer binding to non-loopback address %s without TLS/auth; "
+                "restrict network access or front with an authenticating TLS proxy.",
+                bind_addr,
+            )
+        bound_port = self._server.add_insecure_port(bind_addr)
+        if self.port == 0:
+            self.port = bound_port
+
+    @property
+    def address(self) -> str:
+        return _format_host_port(self.host, self.port)
+
+    @property
+    def capabilities(self) -> Any:
+        return self._session.capabilities
+
+    @property
+    def blob_store(self) -> BlobStore:
+        return self._blob_store
+
+    @property
+    def session_servicer(self) -> SessionServiceServicer:
+        return self._session
+
+    @property
+    def control_servicer(self) -> ControlServiceServicer:
+        return self._control
+
+    @property
+    def health_servicer(self) -> ServeEngineHealthServicer:
+        return self._health
+
+    def add_service(self, register: Callable[[grpc.aio.Server], None]) -> None:
+        """Register an additional gRPC servicer on this server before ``start()``."""
+        register(self._server)
+
+    def _on_engine_dead_cb(self, _reason: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD))
+        except RuntimeError:
+            pass
+
+    def mark_engine_dead(self, reason: str = "engine fatal error") -> None:
+        """Transition server and all active sessions into sticky ENGINE_DEAD state."""
+        self._session.mark_engine_dead(reason)
+
+    async def start(self) -> None:
+        """Start serving Protocol-1 RPCs and transition HealthState to SERVING."""
+        await self._server.start()
+        if self._control._engine_is_healthy():
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
+        else:
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+        if self._health_check_interval_s > 0:
+            self._health_task = asyncio.create_task(self._monitor_health())
+        logger.info("ServeEngineServer (trtllm.serve_engine.v1) started on %s", self.address)
+
+    async def _monitor_health(self) -> None:
+        while not self._stopping:
+            await asyncio.sleep(self._health_check_interval_s)
+            if self._stopping:
+                return
+            try:
+                executor = getattr(self._llm, "_executor", None)
+                fatal = executor is not None and (
+                    getattr(executor, "_fatal_error", None) is not None
+                    or getattr(executor, "_engine_dead", False)
+                )
+                if fatal:
+                    self._session.mark_engine_dead("executor fatal failure")
+                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+                    return
+                if self._session.is_engine_dead:
+                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+                    return
+                if self._session.is_draining:
+                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+                    continue
+                ok = await asyncio.to_thread(self._control._engine_is_healthy)
+                await self._health.set_state(
+                    pb.control_pb2.HEALTH_STATE_SERVING
+                    if ok
+                    else pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("ServeEngineServer health monitor error: %s", exc)
+
+    async def stop(self, grace: float = 5.0) -> None:
+        """Gracefully drain and stop the gRPC server, releasing all blobs."""
+        if self._stopping:
+            return
+        self._stopping = True
+        try:
+            self._session.begin_draining("server shutting down")
+            await self._health.enter_graceful_shutdown()
+            if self._health_task is not None:
+                self._health_task.cancel()
+                await asyncio.gather(self._health_task, return_exceptions=True)
+                self._health_task = None
+            await self._server.stop(grace=grace)
+        finally:
+            self._blob_store.release_all()
+        logger.info("ServeEngineServer stopped")
+
+    async def wait_for_termination(self) -> None:
+        await self._server.wait_for_termination()
+
+
+def launch_serve_engine_server(
+    host: str,
+    port: int,
+    llm_args: dict[str, Any],
+    served_model_name: str | None = None,
+    *,
+    instance_id: str | None = None,
+    limits_overrides: Mapping[str, int] | None = None,
+) -> None:
+    """Blocking entry point for ``trtllm-serve ... --grpc --grpc-protocol serve_engine``.
+
+    Constructs the TRT-LLM ``LLM`` instance from ``llm_args``, starts
+    :class:`ServeEngineServer`, handles SIGTERM/SIGINT cleanly, and shuts down.
+    """
+    try:
+        from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
+
+        _warn_if_python_protobuf()
+    except Exception:
+        pass
+
+    async def _serve() -> None:
+        from tensorrt_llm import LLM as PyTorchLLM
+
+        args_copy = dict(llm_args)
+        args_copy.pop("build_config", None)
+        model = served_model_name or str(args_copy.get("model", ""))
+
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _on_signal() -> None:
+            stop_event.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _on_signal)
+            except NotImplementedError:
+                pass
+
+        llm = None
+        server = None
+        try:
+            llm = PyTorchLLM(**args_copy)
+            server = ServeEngineServer(
+                host=host,
+                port=port,
+                llm=llm,
+                model=model,
+                instance_id=instance_id,
+                limits_overrides=limits_overrides,
+            )
+            if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+                gc.disable()
+            await server.start()
+            await stop_event.wait()
+        finally:
+            if server is not None:
+                await server.stop()
+            if llm is not None:
+                shutdown = getattr(llm, "shutdown", None)
+                if callable(shutdown):
+                    await asyncio.to_thread(shutdown)
+
+    try:
+        import uvloop
+
+        uvloop.run(_serve())
+    except ImportError:
+        asyncio.run(_serve())
+
+
+__all__ = [
+    "ServeEngineServer",
+    "launch_serve_engine_server",
+]
