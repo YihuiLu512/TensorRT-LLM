@@ -2862,6 +2862,12 @@ def encode_step_responses(
             continue
 
         res = rsp.result
+        # Native PyExecutor produces LlmResult whose underlying C++ bindings.executor.Result
+        # is still serialized bytes until deserialize() is called. Without deserializing first,
+        # getattr(res, "finish_reasons", [0]) fails on bytes._result and falls back to [0]
+        # (NOT_FINISHED), causing GenerationResult._handle_sequence to crash when is_final=True.
+        if hasattr(res, "_result") and isinstance(getattr(res, "_result", None), bytes):
+            res.deserialize()
         output_token_ids = getattr(res, "output_token_ids", [[]]) or [[]]
         finish_reasons = getattr(res, "finish_reasons", [0]) or [0]
         cum_lps = getattr(res, "cum_log_probs", None)

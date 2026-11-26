@@ -262,7 +262,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
 
     # Detokenize stays on frontend; worker only deals with token ids
     sp_kwargs.setdefault("detokenize", False)
-    extra_logit_bias = sp_kwargs.pop("_serve_engine_logit_bias", None)
+    sp_kwargs.pop("_serve_engine_logit_bias", None)
     stop_word_ids = sp_kwargs.pop("_stop_word_ids", None)
     bad_word_ids = sp_kwargs.pop("_bad_word_ids", None)
 
@@ -276,8 +276,6 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> Any:
         sp._stop_word_ids = stop_word_ids
     if bad_word_ids:
         sp._bad_word_ids = bad_word_ids
-    if extra_logit_bias:
-        setattr(sp, "_serve_engine_logit_bias", extra_logit_bias)
 
     # ThinkingBudget
     if dreq.thinking_budget:
@@ -304,8 +302,10 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: Any = None) ->
 
     sp = _build_native_sampling_params(dreq)
 
-    # Materialize sparse logit_bias -> embedding_bias tensor on worker using vocab_size
-    sparse_lb = getattr(sp, "_serve_engine_logit_bias", None)
+    # Materialize sparse logit_bias -> embedding_bias tensor on worker using vocab_size.
+    # SamplingParams uses dataclass(slots=True), so read sparse pairs directly from dreq.sampling
+    # instead of attaching ad-hoc attributes onto sp.
+    sparse_lb = dreq.sampling.get("logit_bias") if dreq.sampling else None
     if sparse_lb:
         vocab_size = None
         if worker is not None:
@@ -611,7 +611,7 @@ def worker_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, worker: Any = Non
     cmsg.ParseFromString(payload)
     kind = cmsg.WhichOneof("payload")
     if kind == "submit_batch":
-        dreqs = decode_submit_batch(cmsg.submit_batch)
+        dreqs = decode_submit_batch(cmsg.submit_batch, unlink_shm=True)
         return [_reconstruct_generation_request(dr, worker=worker) for dr in dreqs]
     if kind == "cancel_batch":
         cb = decode_cancel_batch(cmsg.cancel_batch)
@@ -718,11 +718,47 @@ def proxy_decode_raw_frame(raw_bytes: bytes, hmac_key: bytes, *, frontend_id: in
     if kind == "frame":
         frame = smsg.frame
         _PROXY_CONSUMED_SEQ[frontend_id] = int(frame.frame_seq)
-        step_rsps = decode_step_frame(frame)
+        step_rsps = decode_step_frame(frame, unlink_shm=True)
         from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
 
-        out: list[Any] = []
+        # Coalesce multi-beam rows belonging to the same request into one multi-beam
+        # ZmqStepResponse so GenerationResult._handle_response (which iterates
+        # `for beam_idx in range(len(output_token_ids))`) receives all beams together
+        # instead of overwriting beam 0 with each beam's single-element list.
+        grouped: list[Any] = []
+        beam_group_by_key: dict[int, Any] = {}
         for sr in step_rsps:
+            if sr.has_error():
+                grouped.append(sr)
+                continue
+            res = sr.result
+            key = sr.client_id
+            prev = beam_group_by_key.get(key)
+            if (
+                prev is not None
+                and prev.result is not None
+                and res is not None
+                and res.sequence_index != prev.result.sequence_index
+            ):
+                prev_res = prev.result
+                prev_res.output_token_ids.extend(res.output_token_ids)
+                prev_res.finish_reasons.extend(res.finish_reasons)
+                if res.cum_log_probs is not None:
+                    if prev_res.cum_log_probs is None:
+                        prev_res.cum_log_probs = []
+                    prev_res.cum_log_probs.extend(res.cum_log_probs)
+                if res.log_probs is not None:
+                    if prev_res.log_probs is None:
+                        prev_res.log_probs = []
+                    prev_res.log_probs.extend(res.log_probs)
+                prev_res.is_final = prev_res.is_final or res.is_final
+                prev_res.is_request_done = prev_res.is_request_done or res.is_request_done
+                continue
+            beam_group_by_key[key] = sr
+            grouped.append(sr)
+
+        out: list[Any] = []
+        for sr in grouped:
             if sr.has_error():
                 out.append(ErrorResponse(sr.client_id, sr.error_msg, sr.request_id))
                 continue

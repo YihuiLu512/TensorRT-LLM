@@ -1709,6 +1709,63 @@ def test_materialize_embedding_bias_and_session_notices_and_streaming_append_mer
     assert client.get_wire_stats()["pickle_fallbacks"] == 0
 
 
+def test_encode_step_responses_deserializes_lazy_llm_result() -> None:
+    """Regression for Z5: LlmResult._result bytes must be deserialized before reading finish_reasons."""
+
+    class _InnerResult:
+        def __init__(self) -> None:
+            self.output_token_ids = [[42, 43]]
+            self.finish_reasons = [ZmqFinishReason.END_ID]
+            self.sequence_index = 0
+            self.decoding_iter = 2
+            self.avg_decoded_tokens_per_iter = 1.0
+            self.context_phase_params = None
+            self.request_perf_metrics = None
+
+    class _LazyLlmResult:
+        def __init__(self) -> None:
+            self._result: Any = b"serialized-cpp-result"
+            self.is_final = True
+            self.cached_tokens = 0
+            self.cum_log_probs = None
+            self.log_probs = None
+            self.per_pos_drafted = None
+            self.per_pos_accepted = None
+            self.spec_dec_totals = None
+            self.ctx_usage = None
+            self.remote_tail_start = None
+            self.time_breakdown_metrics = None
+            self.context_logits = None
+            self.generation_logits = None
+            self.encoder_output = None
+            self.additional_context_outputs = None
+            self.additional_generation_outputs = None
+
+        def deserialize(self) -> None:
+            self._result = _InnerResult()
+
+        def __getattr__(self, item: str) -> Any:
+            return getattr(self._result, item)
+
+    @dataclasses.dataclass
+    class _LazyRsp:
+        client_id: int = 901
+        request_id: int = 901
+        error_msg: Optional[str] = None
+        result: Any = dataclasses.field(default_factory=_LazyLlmResult)
+
+        def has_error(self) -> bool:
+            return self.error_msg is not None
+
+    smsg = encode_step_responses([_LazyRsp()], frame_seq=1, iter_first=1, iter_last=1)
+    decoded = decode_step_frame(smsg)
+    assert len(decoded) == 1
+    assert decoded[0].result is not None
+    assert decoded[0].result.is_final is True
+    assert decoded[0].result.output_token_ids == [[42, 43]]
+    assert int(decoded[0].result.finish_reasons[0]) == int(ZmqFinishReason.END_ID)
+
+
 # ============================================================================
 # 5. Real pyzmq PAIR + ROUTER/DEALER end-to-end tests (skipped only if pyzmq absent)
 # ============================================================================
