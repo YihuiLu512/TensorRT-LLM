@@ -1622,13 +1622,13 @@ class ServeEngineLLM:
                 extra_compat["disagg_request_id"] = str(int(disagg_id))
             if phase == pb.common_pb2.PHASE_GENERATION_ONLY and req.HasField("queue_age_us"):
                 extra_compat["orig_elapsed_s"] = req.queue_age_us / 1_000_000.0
-            if req.HasField("scheduling"):
-                if req.scheduling.conversation_id:
-                    extra_compat["conversation_id"] = req.scheduling.conversation_id
+            if req.HasField("sched"):
+                if req.sched.conversation_id:
+                    extra_compat["conversation_id"] = req.sched.conversation_id
                 sched_compat: dict[str, Any] = {}
-                if req.scheduling.agent_hierarchy:
+                if req.sched.agent_hierarchy:
                     sched_compat["agent_hierarchy"] = [
-                        [str(n.role), int(n.id)] for n in req.scheduling.agent_hierarchy
+                        [str(n.agent_type), int(n.node_id)] for n in req.sched.agent_hierarchy
                     ]
                 if sched_compat:
                     extra_compat["trtllm.scheduling"] = sched_compat
