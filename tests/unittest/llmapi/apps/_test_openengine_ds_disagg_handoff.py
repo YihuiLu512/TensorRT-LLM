@@ -580,12 +580,12 @@ ROLE_MISMATCH = {
     "context_only": re.compile(
         r"without a context role|context_only request sent to a generation instance"
         r"|context_only request on a non-context instance"
-        r"|phase=2 is not in engine CAP-15 phases"
+        r"|phase=1 is not in engine CAP-15 phases"
     ),
     "generation_only": re.compile(
         r"without a generation role|generation_only request\) sent to a context instance"
         r"|generation_only request on a non-generation instance"
-        r"|phase=3 is not in engine CAP-15 phases"
+        r"|phase=2 is not in engine CAP-15 phases"
     ),
 }
 
