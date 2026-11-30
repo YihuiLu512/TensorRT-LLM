@@ -949,9 +949,19 @@ class CapabilityCache:
             if not dp.HasField("handoff") and not dc.benchmark_gen_only:
                 raise ValueError("disagg.handoff is required for PHASE_GENERATION_ONLY")
             if dp.HasField("handoff"):
-                if not dp.handoff.first_gen_tokens:
+                if dp.handoff.handoff_bytes:
+                    kv_check = pb.disagg_pb2.KvHandoff()
+                    try:
+                        kv_check.ParseFromString(dp.handoff.handoff_bytes)
+                    except Exception as exc:
+                        raise ValueError(f"invalid disagg.handoff payload: {exc}") from exc
+                    if not kv_check.first_gen_tokens:
+                        raise ValueError(
+                            "disagg.handoff.first_gen_tokens must be non-empty for PHASE_GENERATION_ONLY"
+                        )
+                else:
                     raise ValueError(
-                        "disagg.handoff.first_gen_tokens must be non-empty for PHASE_GENERATION_ONLY"
+                        "disagg.handoff payload must be non-empty for PHASE_GENERATION_ONLY"
                     )
                 if dc.max_handoff_bytes > 0:
                     hsize = dp.handoff.ByteSize()
