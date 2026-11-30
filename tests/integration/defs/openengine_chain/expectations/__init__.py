@@ -236,6 +236,23 @@ def applicable(expectations: Iterable[Expectation], nodeid: str, chain: str) -> 
             for e in found
             if not (e.kind == STARTUP_REJECTED and "beam" in (e.reason or "").lower())
         ]
+        # Under Protocol v1 (serve_engine.v1), the client pre-validates CAP-15 DisaggCapabilities.phases
+        # before sending SubmitBatch, so role-mismatch requests are rejected with HTTP 400 at the
+        # frontend without reaching the engine.
+        if (
+            chain == cv.CHAIN_DS
+            and "test_role_mismatch_static_urls" in tid
+            and not any(e.kind == NO_ENGINE_TRAFFIC for e in found)
+        ):
+            found.append(
+                Expectation(
+                    "WT-62",
+                    "_test_openengine_ds_disagg_handoff.py::test_role_mismatch_static_urls*",
+                    NO_ENGINE_TRAFFIC,
+                    "serve_engine client pre-validates CAP-15 phases before sending to the engine",
+                    chains=(cv.CHAIN_DS,),
+                )
+            )
     for kinds in (OUTCOME_KINDS, (LEG_EXPECT,), (TIME_LIMIT,)):
         clashing = [e for e in found if e.kind in kinds]
         if len(clashing) > 1:
