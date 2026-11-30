@@ -10,8 +10,9 @@ Covers all 14 feature families of Table 3-1 across both aggregated and disaggreg
   4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, tensors, metrics, return_expanded_prompt)
   5. n / best_of / beam search (num_sequences, beam_width, num_return_beams, beam_width_array,
      length_penalty, early_stopping, beam_search_diversity_rate, replace_from)
-  6. GuidedDecoding (all 6 kinds incl. choice), LoRA (LoraRef), ThinkingBudget, named logits_processors
-     (strict mode raises UnsupportedCallableError on arbitrary Python callables)
+  6. GuidedDecoding (all 6 kinds incl. choice), LoRA (LoraRef), named logits_processors
+     (strict mode raises UnsupportedCallableError on arbitrary Python callables;
+     thinking_token_budget is handled on the client layer without a wire field)
   7. SchedulingParams (6 fields) + queue_age_us + TraceContext
   8. KvParams (cache_salt, retention incl. TokenRangeRetention, hints incl. KvHintAction)
   9. DisaggParams (AGGREGATED / CONTEXT_ONLY / GENERATION_ONLY, disagg_request_id, schedule_style,
@@ -984,40 +985,16 @@ def _encode_guided_decoding(gd: Any) -> Optional[Any]:
     return None
 
 
-def _encode_processors_and_thinking(
-    sp: Any, req: Any, *, strict: bool
-) -> tuple[Optional[Any], list[str]]:
-    """Extract ThinkingBudget and named logits_processors; reject arbitrary callables in strict mode."""
-    thinking_msg: Optional[Any] = None
+def _encode_processors(sp: Any, req: Any, *, strict: bool) -> list[str]:
+    """Extract named logits_processors; reject arbitrary callables in strict mode.
+
+    ``Request.thinking_budget`` was removed from the serve_engine v1.1 wire contract
+    (thinking_token_budget is enforced on the client layer). Any remaining callable
+    ``logits_processor`` is rejected in strict proto mode.
+    """
     named_procs: list[str] = []
 
-    # 1. Explicit ThinkingBudget object/dict on request or sampling_params
-    tb = getattr(req, "thinking_budget", None) or getattr(sp, "thinking_budget", None)
-    if tb is not None:
-        if isinstance(tb, pb.request_pb2.ThinkingBudget):
-            thinking_msg = tb
-        elif isinstance(tb, Mapping):
-            thinking_msg = pb.request_pb2.ThinkingBudget(
-                budget=int(tb["budget"]),
-                start_tokens=[int(t) for t in tb.get("start_tokens", ())],
-                end_tokens=[int(t) for t in tb.get("end_tokens", ())],
-            )
-        else:
-            thinking_msg = pb.request_pb2.ThinkingBudget(
-                budget=int(getattr(tb, "budget", getattr(tb, "thinking_token_budget", 0))),
-                start_tokens=[
-                    int(t)
-                    for t in getattr(
-                        tb, "start_tokens", getattr(tb, "reasoning_start_token_ids", ())
-                    )
-                ],
-                end_tokens=[
-                    int(t)
-                    for t in getattr(tb, "end_tokens", getattr(tb, "reasoning_end_token_ids", ()))
-                ],
-            )
-
-    # 2. Named logits processors list (string names)
+    # 1. Named logits processors list (string names)
     explicit_names = getattr(req, "logits_processors", None) or getattr(
         sp, "logits_processors", None
     )
@@ -1033,7 +1010,7 @@ def _encode_processors_and_thinking(
                     )
                 raise StrictProtoWireError(f"Non-string logits_processors entry: {item!r}")
 
-    # 3. Legacy SamplingParams.logits_processor (callable or ThinkingBudgetLogitsProcessor)
+    # 2. Legacy SamplingParams.logits_processor (named strings only in strict proto mode)
     raw_proc = getattr(sp, "logits_processor", None)
     if raw_proc is not None:
         proc_list = raw_proc if isinstance(raw_proc, (list, tuple)) else [raw_proc]
@@ -1042,16 +1019,6 @@ def _encode_processors_and_thinking(
                 continue
             if isinstance(proc, str):
                 named_procs.append(proc)
-                continue
-            cls_name = type(proc).__name__
-            if cls_name == "ThinkingBudgetLogitsProcessor" and hasattr(
-                proc, "thinking_token_budget"
-            ):
-                thinking_msg = pb.request_pb2.ThinkingBudget(
-                    budget=int(proc.thinking_token_budget),
-                    start_tokens=[int(t) for t in proc.reasoning_start_token_ids],
-                    end_tokens=[int(t) for t in proc.reasoning_end_token_ids],
-                )
                 continue
             if strict:
                 raise UnsupportedCallableError(
@@ -1062,14 +1029,14 @@ def _encode_processors_and_thinking(
                 f"Cannot encode callable logits_processor ({type(proc).__qualname__}) into proto"
             )
 
-    # 4. apply_batched_logits_processor legacy flag
+    # 3. apply_batched_logits_processor legacy flag
     if (
         bool(getattr(sp, "apply_batched_logits_processor", False))
         and "default_batched" not in named_procs
     ):
         named_procs.append("default_batched")
 
-    return thinking_msg, named_procs
+    return named_procs
 
 
 def _encode_lora(lora: Any) -> Optional[Any]:
@@ -1793,10 +1760,8 @@ def encode_generation_requests(
         if out_msg is not None:
             pb_req.output.CopyFrom(out_msg)
 
-        # ThinkingBudget & named logits processors (strict rejects arbitrary callables)
-        thinking_msg, proc_names = _encode_processors_and_thinking(sp, req, strict=strict)
-        if thinking_msg is not None:
-            pb_req.thinking_budget.CopyFrom(thinking_msg)
+        # Named logits processors (strict rejects arbitrary callables)
+        proc_names = _encode_processors(sp, req, strict=strict)
         if proc_names:
             pb_req.logits_processors.extend(proc_names)
 
@@ -2166,13 +2131,8 @@ def decode_submit_batch(
                 "path": req.lora.path if req.lora.HasField("path") else None,
                 "format": _PROTO_TO_LORA_FORMAT_STR.get(req.lora.format, "hf"),
             }
+        # Request.thinking_budget was removed from serve_engine v1.1 (client-side enforcement).
         thinking = None
-        if req.HasField("thinking_budget"):
-            thinking = {
-                "budget": int(req.thinking_budget.budget),
-                "start_tokens": list(req.thinking_budget.start_tokens),
-                "end_tokens": list(req.thinking_budget.end_tokens),
-            }
         sched = None
         if req.HasField("sched"):
             s = req.sched

@@ -378,4 +378,4 @@ def test_smg_rejects_multiple_frontends_before_engine_start(tmp_path, via_config
         args.extend(["--num_serve_frontends", "4"])
     result = CliRunner().invoke(serve, args)
     assert result.exit_code != 0
-    assert "Multiple gRPC frontends require --grpc-protocol openengine" in result.output
+    assert "Multiple gRPC server frontends require --grpc-protocol openengine" in result.output

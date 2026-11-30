@@ -561,7 +561,7 @@ def test_parked_kv_timeout_and_orphans(parked_served, record_property):
         handed, orphans = _handoffs(served), _orphans(served)
     legs = dict(_context_leg(served, SHORT_PROMPT) for _ in range(PARKED_LEGS))
 
-    if served.chain:
+    if served.chain and not basic._is_serve_engine_protocol():
         assert _handoffs(served) - handed == PARKED_LEGS
         assert _orphans(served) - orphans == PARKED_LEGS
         request_ids = _context_request_ids(dumps)
@@ -573,6 +573,13 @@ def test_parked_kv_timeout_and_orphans(parked_served, record_property):
         for role in basic.ROLES:
             status = _abort(served.engines[role], unknown)
             assert status == "ABORT_STATUS_ALREADY_FINISHED", (role, status)
+    elif served.chain:
+        assert _handoffs(served) - handed == PARKED_LEGS
+        assert _orphans(served) - orphans == PARKED_LEGS
+        record_property(
+            "serve_engine_cancel",
+            "serve_engine v1.1 uses session CancelBatch + ReleaseHandoffs (no unary Control.Abort)",
+        )
     else:
         record_property("ds_i05", "form K cancels only by leaving: a parked request has no client")
 

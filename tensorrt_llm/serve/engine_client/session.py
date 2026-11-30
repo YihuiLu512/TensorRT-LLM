@@ -793,16 +793,28 @@ class SessionClient:
             return handles
         try:
             row_handles = wire_codec._unpack_col(frame.handle, "Q", row_count, "handle")
+            row_flags = (
+                wire_codec._unpack_col(frame.row_flags, "I", row_count, "row_flags")
+                if frame.row_flags
+                else [0] * row_count
+            )
             extra_indices = (
-                wire_codec._unpack_col(frame.extra_index, "I", len(frame.extras), "extra_index")
+                wire_codec._unpack_col(frame.extra_index, "I", row_count, "extra_index")
                 if frame.extra_index
-                else list(range(len(frame.extras)))
+                else None
             )
         except Exception:
             return handles
-        for extra_idx, extra in zip(extra_indices, frame.extras):
-            if not (0 <= extra_idx < row_count):
+        num_extras = len(frame.extras)
+        for row_idx in range(row_count):
+            if not (row_flags[row_idx] & wire_codec.ROW_FLAG_HAS_EXTRA):
                 continue
+            if extra_indices is None:
+                continue
+            extra_idx = extra_indices[row_idx]
+            if not (0 <= extra_idx < num_extras):
+                continue
+            extra = frame.extras[extra_idx]
             has_remote = False
             if extra.HasField("prompt_info"):
                 pi = extra.prompt_info
@@ -821,7 +833,7 @@ class SessionClient:
                     if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm"):
                         has_remote = True
             if has_remote:
-                handles.add(int(row_handles[extra_idx]))
+                handles.add(int(row_handles[row_idx]))
         return handles
 
     def _cleanup_handle_resources(self, handle: int, *, release_remote: bool) -> None:

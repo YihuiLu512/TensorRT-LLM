@@ -548,7 +548,14 @@ def run_handoff(
 
 
 def server_info(endpoint: str, *, timeout: float = 30.0) -> dict[str, Any]:
-    """``Control.GetServerInfo`` as JSON."""
+    """``Control.GetServerInfo`` (or ``serve_engine.v1.ControlService.GetInfo``) as JSON."""
+    if os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "").strip().lower() == "serve_engine":
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        with grpc.insecure_channel(endpoint) as channel:
+            stub = se_pb.control_pb2_grpc.ControlServiceStub(channel)
+            reply = stub.GetInfo(se_pb.control_pb2.GetInfoRequest(), timeout=timeout)
+        return MessageToDict(reply, preserving_proto_field_name=True)
     with grpc.insecure_channel(endpoint) as channel:
         stub = openengine_pb2_grpc.ControlStub(channel)
         reply = stub.GetServerInfo(server_pb2.GetServerInfoRequest(), timeout=timeout)
@@ -556,7 +563,20 @@ def server_info(endpoint: str, *, timeout: float = 30.0) -> dict[str, Any]:
 
 
 def get_load(endpoint: str, *, timeout: float = 30.0) -> dict[str, Any]:
-    """``Control.GetLoad`` (per rank) as JSON."""
+    """``Control.GetLoad`` (or ``serve_engine.v1.ControlService.GetLoad``) as JSON."""
+    if os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "").strip().lower() == "serve_engine":
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        from .proof import _serve_engine_load_counters
+
+        with grpc.insecure_channel(endpoint) as channel:
+            stub = se_pb.control_pb2_grpc.ControlServiceStub(channel)
+            reply = stub.GetLoad(se_pb.control_pb2.GetLoadRequest(), timeout=timeout)
+        out = MessageToDict(reply, preserving_proto_field_name=True)
+        out["running_requests"] = int(reply.running_requests)
+        out["queued_requests"] = int(reply.queued_requests)
+        out["attributes"] = {k: float(v) for k, v in _serve_engine_load_counters(reply).items()}
+        return out
     with grpc.insecure_channel(endpoint) as channel:
         stub = openengine_pb2_grpc.ControlStub(channel)
         reply = stub.GetLoad(server_pb2.GetLoadRequest(include_per_rank=True), timeout=timeout)

@@ -600,9 +600,9 @@ def test_all_sampling_22_fields_and_stop_7_fields_and_output_options_roundtrip()
     assert o["metrics"] == {"perf": True, "time_breakdown": True, "decoding_stats": True}
     assert o["return_expanded_prompt"] is True
 
-    # Verify LoRA, ThinkingBudget, named logits processors
+    # Verify LoRA and named logits processors (Request.thinking_budget removed in v1.1)
     assert d.lora == {"adapter_id": 7, "name": "sql-lora", "path": "/models/sql", "format": "nemo"}
-    assert d.thinking_budget == {"budget": 256, "start_tokens": [1001], "end_tokens": [1002, 1003]}
+    assert d.thinking_budget is None
     assert d.logits_processors == ["custom_proc_a", "custom_proc_b"]
 
     # Verify SchedulingParams + TraceContext
@@ -666,19 +666,16 @@ def test_guided_decoding_all_6_kinds_and_callable_rejection() -> None:
         assert decoded[idx].guided["kind"] == expected_kind
     assert decoded[5].guided["choices"] == ["alpha", "beta", "gamma"]
 
-    # ThinkingBudgetLogitsProcessor is cleanly extracted into ThinkingBudget
+    # Request.thinking_budget was removed from v1.1 wire contract; callable ThinkingBudgetLogitsProcessor
+    # is rejected in strict proto mode just like any other arbitrary Python callable.
     tb_proc = ThinkingBudgetLogitsProcessor(64, [151667], [151668])
     tb_req = _MockGenerationRequest(
         id=99,
         prompt_token_ids=[1, 2],
         sampling_params=_MockSamplingParams(logits_processor=tb_proc),
     )
-    tb_dec = decode_submit_batch(encode_generation_requests([tb_req], strict=True))[0]
-    assert tb_dec.thinking_budget == {
-        "budget": 64,
-        "start_tokens": [151667],
-        "end_tokens": [151668],
-    }
+    with pytest.raises(UnsupportedCallableError):
+        encode_generation_requests([tb_req], strict=True)
 
     # Arbitrary Python callable logits_processor MUST raise UnsupportedCallableError in strict mode
     bad_req = _MockGenerationRequest(

@@ -4104,7 +4104,7 @@ class TestServeDefaults:
                 pytest.raises(
                     click.UsageError,
                     match=
-                    "Multiple gRPC frontends require --grpc-protocol openengine"
+                    "Multiple gRPC server frontends require --grpc-protocol openengine"
                 ),
         ):
             serve_main(

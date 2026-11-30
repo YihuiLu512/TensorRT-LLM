@@ -626,9 +626,40 @@ def served(groups) -> Served:
     return groups.get()
 
 
+def _is_serve_engine_protocol() -> bool:
+    return os.environ.get("TRTLLM_TEST_CHAIN_PROTOCOL", "").strip().lower() == "serve_engine"
+
+
 def engine_server_info(endpoint: str):
-    """The engine's ``ServerInfo`` message."""
+    """The engine's ``ServerInfo`` message (or compatible view over ``serve_engine.v1`` ``GetInfo``)."""
+    import types
+
     import grpc
+
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+
+        with grpc.insecure_channel(endpoint) as channel:
+            control = se_pb.control_pb2_grpc.ControlServiceStub(channel)
+            info = control.GetInfo(se_pb.control_pb2.GetInfoRequest(), timeout=60)
+        caps = info.capabilities
+        local_eps = []
+        for ep in caps.disagg.rendezvous:
+            host = ep.host
+            port = int(ep.port)
+            if not host and ep.uri:
+                parts = urllib.parse.urlsplit(ep.uri if "://" in ep.uri else f"//{ep.uri}")
+                host = parts.hostname or ""
+                port = int(parts.port or 0)
+            local_eps.append(types.SimpleNamespace(host=host, port=port))
+        return types.SimpleNamespace(
+            capacity=types.SimpleNamespace(
+                max_running_requests=int(caps.model.max_batch_size),
+                kv_block_size=int(caps.kv.tokens_per_block),
+            ),
+            kv_connector=types.SimpleNamespace(local_endpoints=local_eps),
+            _raw_info=info,
+        )
 
     from tensorrt_llm.grpc.openengine.bindings import openengine_pb2_grpc, server_pb2
 
@@ -638,8 +669,32 @@ def engine_server_info(endpoint: str):
 
 
 def engine_extras(endpoint: str) -> tuple[dict, dict]:
-    """The engine's ``ServerInfo.extra`` and ``ModelInfo.extra``."""
+    """The engine's ``ServerInfo.extra`` and ``ModelInfo.extra`` (or ``serve_engine.v1`` view)."""
     import grpc
+
+    if _is_serve_engine_protocol():
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+        from tensorrt_llm.grpc.openengine_conventions import CONVENTIONS_VERSION
+
+        with grpc.insecure_channel(endpoint) as channel:
+            control = se_pb.control_pb2_grpc.ControlServiceStub(channel)
+            info = control.GetInfo(se_pb.control_pb2.GetInfoRequest(), timeout=60)
+        caps = info.capabilities
+        tf = caps.tokenizer
+        server_extra = {
+            "trtllm_conventions_version": CONVENTIONS_VERSION,
+            "trtllm_supports_subagent_affinity": bool(caps.scheduling.subagent_affinity),
+        }
+        model_extra = {
+            "trtllm_tokenizer_fingerprint": {
+                "tokenizer_class": tf.tokenizer_class,
+                "vocab_size": int(tf.vocab_size),
+                "bos_token_id": int(tf.bos_token_id) if tf.HasField("bos_token_id") else None,
+                "eos_token_id": int(tf.eos_token_id) if tf.HasField("eos_token_id") else None,
+                "files_sha256": tf.files_sha256,
+            }
+        }
+        return server_extra, model_extra
 
     from tensorrt_llm.grpc.openengine.bindings import model_pb2, openengine_pb2_grpc
     from tensorrt_llm.grpc.openengine_conventions import struct_to_dict
