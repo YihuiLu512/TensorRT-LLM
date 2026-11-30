@@ -837,6 +837,7 @@ class ServeEngineRequestOutput:
                     and row.handoff is not None
                 ):
                     dp = self.disaggregated_params
+                    ctx_rid = getattr(dp, "ctx_request_id", None)
                     usage = Usage(
                         prompt_tokens=len(self.prompt_token_ids),
                         completion_tokens=0,
@@ -846,7 +847,7 @@ class ServeEngineRequestOutput:
                         PrefillReady(
                             output_index=row.seq,
                             kv_session=KvSessionSpec(
-                                session_id=str(getattr(dp, "ctx_request_id", "") or ""),
+                                session_id="" if ctx_rid is None else str(int(ctx_rid)),
                                 transfer_backend="",
                             ),
                             usage=usage,
@@ -1087,12 +1088,48 @@ class ServeEngineRequestOutput:
             if item.is_final and self._disaggregated_params is not None:
                 from tensorrt_llm.serve.openai_protocol import to_disaggregated_params
 
-                dp = to_disaggregated_params(
-                    self.disaggregated_params or self._disaggregated_params
+                src_dp = self.disaggregated_params or self._disaggregated_params
+                dp = to_disaggregated_params(src_dp)
+                handoff_attrs = getattr(src_dp, "openengine_handoff_attributes", None)
+                if dp is not None and handoff_attrs is not None:
+                    dp.openengine_handoff_attributes = handoff_attrs
+                # Context-only handoff: replace the minimal postproc-worker placeholder with
+                # the full unpacked SignedHandoff (opaque_state, ctx_info_endpoint,
+                # first_gen_tokens, ctx_usage, etc.) regardless of whether the worker populated
+                # a sparse DisaggregatedParams object.
+                is_ctx_handoff = (
+                    self.disaggregated_params is not None
+                    and getattr(self.disaggregated_params, "request_type", None) == "context_only"
                 )
                 for choice in getattr(chunks, "choices", None) or ():
-                    if getattr(choice, "disaggregated_params", False) is None:
+                    existing_dp = getattr(choice, "disaggregated_params", False)
+                    if is_ctx_handoff or existing_dp is None:
+                        if (
+                            dp is not None
+                            and existing_dp is not None
+                            and existing_dp is not False
+                            and getattr(dp, "resolved_thinking", None) is None
+                            and getattr(existing_dp, "resolved_thinking", None) is not None
+                        ):
+                            dp.resolved_thinking = existing_dp.resolved_thinking
                         choice.disaggregated_params = dp
+                if (
+                    is_ctx_handoff
+                    and hasattr(chunks, "disaggregated_params")
+                    and not getattr(chunks, "choices", None)
+                ):
+                    chunks.disaggregated_params = dp
+                    if hasattr(chunks, "prompt_token_ids"):
+                        chunks.prompt_token_ids = list(self.prompt_token_ids)
+                if (
+                    isinstance(chunks, tuple)
+                    and chunks
+                    and hasattr(chunks[0], "disaggregated_params")
+                ):
+                    if is_ctx_handoff:
+                        chunks[0].disaggregated_params = dp
+                        if hasattr(chunks[0], "prompt_token_ids"):
+                            chunks[0].prompt_token_ids = list(self.prompt_token_ids)
             self.outputs[0]._postprocess_result = chunks
             if item.is_final:
                 self.finished = True
