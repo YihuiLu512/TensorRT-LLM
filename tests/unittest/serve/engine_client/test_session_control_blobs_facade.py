@@ -732,6 +732,10 @@ def test_facade_streaming_nonstreaming_stop_trim_best_of_and_disagg():
             stats = [s async for s in facade.get_stats_async()]
             assert len(stats) >= 1
             assert stats[0]["numActiveRequests"] == 2
+            # Second poll with no new iteration stats must return [] (not synthetic GetLoad)
+            # when the engine declares capabilities.metrics.iteration_stats=True.
+            stats_second = [s async for s in facade.get_stats_async()]
+            assert stats_second == []
 
             # 6) Disconnect abort -> CancelBatch sent
             async def hang_handler(req, ack, send_msg, frame_seq_ref):

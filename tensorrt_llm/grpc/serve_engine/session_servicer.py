@@ -536,6 +536,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         limits_overrides: Mapping[str, int] | None = None,
         logits_processor_registry: Mapping[str, Callable[..., Any]] | None = None,
         on_engine_dead: Callable[[str], None] | None = None,
+        on_counters_changed: Callable[[], None] | None = None,
         subagent_affinity_auth_key: str | None = None,
         allowed_kv_offload_dir: str | None = None,
     ) -> None:
@@ -546,6 +547,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
         self._limits_overrides = dict(limits_overrides or {})
         self._logits_processor_registry = dict(logits_processor_registry or {})
         self._on_engine_dead = on_engine_dead
+        self._on_counters_changed = on_counters_changed
         self._subagent_affinity_auth_key = subagent_affinity_auth_key
         self._allowed_kv_offload_dir = allowed_kv_offload_dir
 
@@ -585,6 +587,15 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
     @property
     def is_engine_dead(self) -> bool:
         return self._engine_dead
+
+    def notify_counters_changed(self) -> None:
+        """Notify listeners (e.g. native C++ GetLoad cache) when disagg counters change."""
+        cb = self._on_counters_changed
+        if cb is not None:
+            try:
+                cb()
+            except Exception as exc:
+                logger.debug("on_counters_changed callback failed: %s", exc)
 
     def total_inflight_handles(self) -> int:
         return sum(len(s.inflight) for s in self._sessions.values())
@@ -1202,6 +1213,7 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                         )
                         extra.handoff.CopyFrom(signed_ho)
                         self.disagg_counters.context_done_emitted += 1
+                        self.notify_counters_changed()
                         finished_seqs.add(seq_idx)
                         req_state.terminal_emitted = True
                         # CONTEXT_DONE row carries no tokens (common.proto:64).
@@ -1947,6 +1959,8 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
 
             sess.inflight[mapped.handle] = req_state
             req_state.task = asyncio.create_task(self._run_request(sess, req_state))
+        if accepted_pairs:
+            self.notify_counters_changed()
 
     def _handle_cancel_batch(self, sess: _SessionState, cancel_batch: Any) -> None:
         if cancel_batch.consumed_frame_seq:

@@ -253,3 +253,41 @@ def test_native_cpp_health_and_load_bypass_gil() -> None:
             await srv.stop(grace=1.0)
 
     asyncio.run(_run())
+
+
+def test_native_cpp_getload_counters_visible_immediately_without_sleep() -> None:
+    """disagg_counters must sync immediately into the C++ GetLoad snapshot on request acceptance."""
+
+    async def _run() -> None:
+        steps = [
+            FakeResult(
+                prompt_token_ids=[1, 2],
+                outputs=[FakeOutput(index=0, token_ids=[11], finish_reason="length")],
+                finished=True,
+                iter=1,
+            ),
+        ]
+        llm = FakeLLM()
+        llm.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
+        srv = ServeEngineServer("127.0.0.1", 0, llm, model="counter-sync-test", server_impl="cpp")
+        await srv.start()
+        try:
+            # Wait for the initial 0-count LoadInfo snapshot to land in C++ cache so the
+            # fast path is active BEFORE the request arrives (same race as fast GPU tests).
+            await asyncio.sleep(0.05)
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                ctl = pb.control_pb2_grpc.ControlServiceStub(ch)
+                before = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert before.disagg.accepted_aggregated == 0
+
+                toks, fin = await _run_single_prompt(srv.address, [1, 2], max_tokens=1)
+                assert toks == [11]
+                assert fin == pb.common_pb2.FINISH_REASON_LENGTH
+
+                # Query GetLoad IMMEDIATELY (zero sleep, well within the 0.25s periodic refresh).
+                after = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert after.disagg.accepted_aggregated == 1
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())

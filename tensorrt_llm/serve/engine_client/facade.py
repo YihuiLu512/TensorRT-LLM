@@ -1503,6 +1503,7 @@ class ServeEngineLLM:
         self._health_task: asyncio.Task[None] | None = None
         self._subagent_affinity_key: str | None = None
         self._last_iter_seen: int | None = None
+        self._last_load_stat_key: tuple[int, int, int, int] | None = None
         self._kv_events_buffer: list[dict[str, Any]] = []
         self._kv_events_task: asyncio.Task[None] | None = None
         self._counter: Any = None
@@ -2369,12 +2370,21 @@ class ServeEngineLLM:
                 for st in resp.stats:
                     self._last_iter_seen = max(self._last_iter_seen or 0, int(st.iter))
                     out.append(iteration_stats_proto_to_native(st))
-                if out:
-                    return out
+                return out
             except grpc.aio.AioRpcError:
-                pass
+                return []
         try:
             load = await self._control.get_load(timeout=self._control_timeout)
+            key = (
+                int(load.running_requests),
+                int(load.queued_requests),
+                int(load.kv_blocks_used),
+                int(load.kv_blocks_total),
+            )
+            idle = key[0] == 0 and key[1] == 0
+            if idle and key == self._last_load_stat_key:
+                return []
+            self._last_load_stat_key = key
             return [load_info_proto_to_iteration_stat(load)]
         except grpc.aio.AioRpcError:
             return []

@@ -1070,6 +1070,8 @@ class ControlServiceServicer(pb.control_pb2_grpc.ControlServiceServicer):
             elif st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED:
                 self._session.disagg_counters.pending_cancelled_handoffs += 1
             results.append(pb.control_pb2.ReleaseHandoffResult(key=item, status=st_enum))
+        if results:
+            self._session.notify_counters_changed()
         return pb.control_pb2.ReleaseHandoffsResponse(results=results)
 
     # ---- CTL-09 GetTransceiverState ----

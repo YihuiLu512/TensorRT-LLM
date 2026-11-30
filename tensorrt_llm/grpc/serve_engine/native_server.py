@@ -24,6 +24,7 @@ import importlib.util
 import logging
 import os
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -208,6 +209,7 @@ class NativeServeEngineTransport:
         self._session_thread: threading.Thread | None = None
         self._control_thread: threading.Thread | None = None
         self._load_refresh_task: asyncio.Task[Any] | None = None
+        self._last_load_proto: Any = None
 
         # Active stream state tracked on the asyncio loop
         self._session_streams: dict[
@@ -319,7 +321,49 @@ class NativeServeEngineTransport:
         )
 
     def set_load_snapshot(self, load_proto: Any) -> None:
+        self._last_load_proto = load_proto
         self._cpp.set_load_snapshot(load_proto.SerializeToString())
+
+    def sync_disagg_counters_to_load_snapshot(self) -> None:
+        """Immediately reflect disagg_counters mutations in the cached C++ LoadInfo snapshot.
+
+        Preserves off-GIL GetLoad serving while ensuring zero-latency visibility of
+        accepted_aggregated / accepted_context_only / accepted_generation_only /
+        context_done_emitted counters immediately after request acceptance or handoff.
+        """
+        if self._stopped:
+            return
+        load = pb.control_pb2.LoadInfo()
+        if self._last_load_proto is not None:
+            load.CopyFrom(self._last_load_proto)
+        else:
+            load.sampled_at_unix_nanos = time.time_ns()
+        load.inflight_handles = self._session.total_inflight_handles()
+        load.dropped_rows = self._session.dropped_rows
+        dc = self._session.disagg_counters
+        if self._session.capabilities.disagg.transfer_backend or (
+            dc.accepted_aggregated
+            or dc.accepted_context_only
+            or dc.accepted_generation_only
+            or dc.context_done_emitted
+        ):
+            load.disagg.CopyFrom(
+                pb.control_pb2.DisaggLoadInfo(
+                    accepted_aggregated=dc.accepted_aggregated,
+                    accepted_context_only=dc.accepted_context_only,
+                    accepted_generation_only=dc.accepted_generation_only,
+                    context_done_emitted=dc.context_done_emitted,
+                    active_handoffs=dc.active_handoffs,
+                    expired_handoffs=dc.expired_handoffs,
+                    released_handoffs=dc.released_handoffs,
+                    released_undelivered_handoffs=dc.released_undelivered_handoffs,
+                    pending_cancelled_handoffs=dc.pending_cancelled_handoffs,
+                    consumed_handoffs=dc.consumed_handoffs,
+                    failed_handoffs=dc.failed_handoffs,
+                    gen_watchdog_fired=dc.gen_watchdog_fired,
+                )
+            )
+        self.set_load_snapshot(load)
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -345,7 +389,7 @@ class NativeServeEngineTransport:
             try:
                 load = await self._control.GetLoad(empty_req, dummy_ctx)
                 if load is not None and not self._stopped:
-                    self._cpp.set_load_snapshot(load.SerializeToString())
+                    self.set_load_snapshot(load)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

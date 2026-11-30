@@ -19,6 +19,7 @@ import grpc
 from grpc_health.v1 import health_pb2_grpc
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
+from tensorrt_llm.logger import logger as tllm_logger
 
 from .blob_store import (
     DEFAULT_BLOB_TTL_MS,
@@ -204,6 +205,7 @@ class ServeEngineServer:
             limits_overrides=limits_overrides,
             logits_processor_registry=logits_processor_registry,
             on_engine_dead=self._on_engine_dead_cb,
+            on_counters_changed=self._sync_native_load_counters,
             subagent_affinity_auth_key=subagent_affinity_auth_key,
             allowed_kv_offload_dir=allowed_kv_offload_dir,
         )
@@ -300,6 +302,10 @@ class ServeEngineServer:
             state, message=msg, transfer_backend=tb, active_handoffs=ah
         )
 
+    def _sync_native_load_counters(self) -> None:
+        if self._native_transport is not None:
+            self._native_transport.sync_disagg_counters_to_load_snapshot()
+
     def add_service(self, register: Callable[[grpc.aio.Server], None]) -> None:
         """Register an additional gRPC servicer on this server before ``start()``."""
         if self._server is None:
@@ -331,11 +337,9 @@ class ServeEngineServer:
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
         if self._health_check_interval_s > 0:
             self._health_task = asyncio.create_task(self._monitor_health())
-        logger.info(
-            "ServeEngineServer (trtllm.serve_engine.v1, impl=%s) started on %s",
-            self._server_impl,
-            self.address,
-        )
+        msg = f"ServeEngineServer (trtllm.serve_engine.v1, impl={self._server_impl}) started on {self.address}"
+        logger.info("%s", msg)
+        tllm_logger.info(msg)
 
     async def _monitor_health(self) -> None:
         while not self._stopping:
@@ -393,6 +397,7 @@ class ServeEngineServer:
                     pass
             self._blob_store.release_all()
         logger.info("ServeEngineServer stopped")
+        tllm_logger.info("ServeEngineServer stopped")
 
     async def wait_for_termination(self) -> None:
         if self._native_transport is not None:
