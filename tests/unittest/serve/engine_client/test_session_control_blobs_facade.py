@@ -592,6 +592,7 @@ def test_session_client_disconnect_synthesizes_slow_consumer_and_phase_retry_sco
             kv = pb.disagg_pb2.KvHandoff(
                 disagg_request_id=555,
                 schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                first_gen_tokens=[10],
             )
             req = pb.request_pb2.Request(
                 handle=10,

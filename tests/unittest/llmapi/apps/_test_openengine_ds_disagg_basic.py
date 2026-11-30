@@ -697,7 +697,9 @@ def engine_extras(endpoint: str) -> tuple[dict, dict]:
             FP_VOCAB_SIZE: int(tf.vocab_size),
             FP_EOS_TOKEN_IDS: [int(x) for x in tf.eos_token_ids],
             FP_BOS_TOKEN_ID: int(tf.bos_token_id) if tf.HasField("bos_token_id") else None,
-            FP_FILES_SHA256: dict(tf.files_sha256),
+            FP_FILES_SHA256: (
+                {"_canonical_sha256": bytes(tf.files_sha256).hex()} if tf.files_sha256 else {}
+            ),
         }
         return server_extra, model_extra
 
@@ -784,6 +786,33 @@ def test_startup_tokenizer_and_fingerprint(served, model_path):
         conventions_version,
     )
     from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+    if _is_serve_engine_protocol():
+        import grpc
+
+        from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
+        from tensorrt_llm.serve.engine_client.capabilities import (
+            compare_tokenizer_fingerprint,
+            compute_local_tokenizer_fingerprint,
+        )
+
+        local_se = compute_local_tokenizer_fingerprint(
+            DeepseekV41Tokenizer.from_pretrained(model_path), model_path
+        )
+        assert set(served.engines) == set(ROLES), served.engines
+        for role, endpoint in served.engines.items():
+            with grpc.insecure_channel(endpoint) as channel:
+                info = se_pb.control_pb2_grpc.ControlServiceStub(channel).GetInfo(
+                    se_pb.control_pb2.GetInfoRequest(), timeout=60
+                )
+            tf = info.capabilities.tokenizer
+            assert tf.vocab_size > 0, (role, tf)
+            assert tf.files_sha256, f"the {role} engine reports empty CAP-02 files_sha256"
+            mismatches = compare_tokenizer_fingerprint(local_se, tf)
+            assert not mismatches, (role, [str(m) for m in mismatches])
+        models = served.client().models.list()
+        assert [m.id for m in models.data] == [MODEL_NAME]
+        return
 
     local = compute_tokenizer_fingerprint(
         DeepseekV41Tokenizer.from_pretrained(model_path), model_path
