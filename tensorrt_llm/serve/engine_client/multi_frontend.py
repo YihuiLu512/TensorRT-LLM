@@ -410,7 +410,12 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
 
 
 def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_uds: str) -> None:
-    from tensorrt_llm.serve._frontend_processes import MultiFrontendMode, _signal_frontend_ready
+    from tensorrt_llm.commands.serve import _diagnose_port_in_use
+    from tensorrt_llm.serve._frontend_processes import (
+        MultiFrontendMode,
+        _frontend_affinity_sockets,
+        _signal_frontend_ready,
+    )
     from tensorrt_llm.serve.multi_frontend import MultiFrontendServing
 
     raw_id = os.environ.get(_FRONTEND_ID_ENV)
@@ -424,16 +429,34 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
         )
     os.environ["TRTLLM_RESPONSES_API_DISABLE_STORE"] = "1"
     postproc_total = _postproc_total(config.llm_args)
-    family = _address_family(config.host, config.port)
+    host, port = config.host, config.port
+    launcher_pid = os.getppid()
+    family = _address_family(host, port)
+    mode = MultiFrontendMode(num_frontends=num_frontends, is_attached_frontend=True)
 
     with _stopped_by_sigterm() as sigterm, contextlib.ExitStack() as stack:
-        sock = stack.enter_context(_bind_shared_port(config.host, config.port, family))
+        sock = stack.enter_context(_bind_shared_port(host, port, family))
+        affinity_sock, _ = stack.enter_context(
+            _frontend_affinity_sockets(
+                host,
+                port,
+                family,
+                mode,
+                config.llm_args.get("serve_frontend_affinity_port_stride"),
+                _diagnose_port_in_use,
+            )
+        )
         facade, server = _build_frontend(
             config,
             postproc_workers=postproc_share(postproc_total, num_frontends, frontend_id),
-            serving=MultiFrontendServing(launcher_uds=launcher_uds, is_launcher=False),
+            serving=MultiFrontendServing(
+                launcher_uds=launcher_uds, is_launcher=False, launcher_pid=launcher_pid
+            ),
             want_iteration_stats=False,
         )
+        sockets = [sock]
+        if affinity_sock is not None:
+            sockets.append(affinity_sock)
 
         async def run_attached() -> None:
             sigterm.cancel_on_signal(asyncio.current_task())
@@ -441,10 +464,8 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
                 gc.disable()
             try:
                 await facade.start(subscribe_kv_events=False)
-                _signal_frontend_ready(
-                    MultiFrontendMode(num_frontends=num_frontends, is_attached_frontend=True)
-                )
-                await _serve_with_sigterm(server, config, [sock], sigterm)
+                _signal_frontend_ready(mode)
+                await _serve_with_sigterm(server, config, sockets, sigterm)
             finally:
                 sigterm.stop_cancelling()
                 await _finish_shielded(facade.aclose())
