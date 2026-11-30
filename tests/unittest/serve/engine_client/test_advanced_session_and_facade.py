@@ -24,6 +24,9 @@ from tensorrt_llm.serve.engine_client.errors import EngineRequestError
 from tensorrt_llm.serve.engine_client.facade import ServeEngineLLM, adapt_server
 from tensorrt_llm.serve.engine_client.session import SessionClient
 
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
 
 @dataclasses.dataclass
 class BeamSP:

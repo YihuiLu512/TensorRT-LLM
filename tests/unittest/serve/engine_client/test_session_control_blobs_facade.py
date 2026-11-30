@@ -31,6 +31,9 @@ from tensorrt_llm.serve.engine_client.multi_frontend import postproc_share
 from tensorrt_llm.serve.engine_client.postproc_pool import PostprocPool, shard_for_handle
 from tensorrt_llm.serve.engine_client.session import SessionClient
 
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
 
 @dataclasses.dataclass
 class SimpleSP:

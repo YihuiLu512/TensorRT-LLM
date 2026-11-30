@@ -18,10 +18,15 @@ from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
 from tensorrt_llm.grpc.serve_engine import ServeEngineServer, is_native_available
 
-pytestmark = pytest.mark.skipif(
-    not is_native_available(),
-    reason="Native nanobind C++ gRPC module (_serve_engine_native) not built",
-)
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.threadleak(enabled=False),
+    pytest.mark.skipif(
+        not is_native_available(),
+        reason="Native nanobind C++ gRPC module (_serve_engine_native) not built",
+    ),
+]
 
 
 async def _run_single_prompt(

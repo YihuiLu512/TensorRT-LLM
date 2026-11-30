@@ -15,6 +15,9 @@ from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
 from tensorrt_llm.grpc.serve_engine.server import ServeEngineServer
 
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
 
 def test_blob_upload_fetch_range_and_release() -> None:
     async def _run() -> None:

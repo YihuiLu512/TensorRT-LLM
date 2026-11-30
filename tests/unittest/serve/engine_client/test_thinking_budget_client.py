@@ -10,12 +10,17 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tensorrt_llm.grpc.serve_engine import ServeEngineServer
 from tensorrt_llm.serve.engine_client import (
     ServeEngineLLM,
     ThinkingBudgetMonitor,
     ThinkingBudgetSpec,
 )
+
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 
 def _load_grpc_conftest() -> Any:

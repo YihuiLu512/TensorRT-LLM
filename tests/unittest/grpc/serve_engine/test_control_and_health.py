@@ -15,6 +15,9 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.grpc.serve_engine.server import ServeEngineServer
 
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
 
 def test_control_service_info_health_load_kv_stats_transceiver() -> None:
     async def _run() -> None:
