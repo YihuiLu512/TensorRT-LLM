@@ -691,7 +691,7 @@ def engine_extras(endpoint: str) -> tuple[dict, dict]:
         server_extra = {
             CONVENTIONS_VERSION_KEY: CONVENTIONS_VERSION,
             "trtllm_conventions_version": CONVENTIONS_VERSION,
-            "trtllm_supports_subagent_affinity": bool(caps.scheduling.subagent_affinity),
+            "trtllm_supports_subagent_affinity": bool(caps.sched.subagent_affinity),
         }
         model_extra = {
             FP_VOCAB_SIZE: int(tf.vocab_size),

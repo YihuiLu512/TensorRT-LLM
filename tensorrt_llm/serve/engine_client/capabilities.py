@@ -470,9 +470,16 @@ class CapabilityCache:
                     f"Request serialized size {req_size} exceeds session limit max_request_bytes={max_request_bytes}"
                 )
 
-        # Prompt length vs CAP-01 max_seq_len (pure text / preprocessed; media expands on engine)
+        # Prompt length & token-id range vs CAP-01/CAP-02 (pure text / preprocessed; media expands on engine)
         mm_mode = req.mm.mode if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
         if caps.HasField("model"):
+            vocab_limit = int(caps.model.vocab_size) if caps.model.vocab_size > 0 else 0
+            if vocab_limit > 0:
+                for tok in req.prompt_tokens:
+                    if tok < 0 or tok >= vocab_limit:
+                        raise ValueError(
+                            f"prompt token id {tok} is out of vocab range [0, {vocab_limit})"
+                        )
             if req.encoder_input_tokens and not caps.model.is_encoder_decoder:
                 raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
             cp_size = (
@@ -555,7 +562,9 @@ class CapabilityCache:
                 cap_kind = _GUIDED_ONEOF_TO_CAP_KIND.get(gkind, 0)
                 allowed_kinds = set(caps.guided.kinds) if caps.HasField("guided") else set()
                 if cap_kind not in allowed_kinds:
-                    raise ValueError(f"guided.{gkind} is not supported by this engine")
+                    raise ValueError(
+                        f"guided_decoding guided.{gkind} is not supported by this engine"
+                    )
                 if gkind == "json_object" and not req.guided.json_object:
                     raise ValueError("guided.json_object must be true when set")
 
@@ -939,12 +948,17 @@ class CapabilityCache:
         elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
             if not dp.HasField("handoff") and not dc.benchmark_gen_only:
                 raise ValueError("disagg.handoff is required for PHASE_GENERATION_ONLY")
-            if dp.HasField("handoff") and dc.max_handoff_bytes > 0:
-                hsize = dp.handoff.ByteSize()
-                if hsize > dc.max_handoff_bytes:
+            if dp.HasField("handoff"):
+                if not dp.handoff.first_gen_tokens:
                     raise ValueError(
-                        f"disagg.handoff size {hsize} exceeds CAP-15 max_handoff_bytes={dc.max_handoff_bytes}"
+                        "disagg.handoff.first_gen_tokens must be non-empty for PHASE_GENERATION_ONLY"
                     )
+                if dc.max_handoff_bytes > 0:
+                    hsize = dp.handoff.ByteSize()
+                    if hsize > dc.max_handoff_bytes:
+                        raise ValueError(
+                            f"disagg.handoff size {hsize} exceeds CAP-15 max_handoff_bytes={dc.max_handoff_bytes}"
+                        )
         # Disagg combination checks
         sp = req.sampling if req.HasField("sampling") else None
         if sp is not None:

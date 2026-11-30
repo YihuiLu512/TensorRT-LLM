@@ -1801,7 +1801,9 @@ class ServeEngineLLM:
             self._healthy = False
 
     def _mark_engine_lost(self, reason: str) -> None:
-        logger.error(f"ServeEngineLLM lost engine {self.endpoint}: {reason}")
+        logger.error(
+            f"ServeEngineLLM lost engine {self.endpoint}: {reason}; stopping this frontend"
+        )
         self._healthy = False
         self._executor._set_fatal_error(RuntimeError(reason))
         if self._on_engine_lost is not None:

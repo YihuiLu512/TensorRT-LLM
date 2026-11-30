@@ -573,8 +573,18 @@ def get_load(endpoint: str, *, timeout: float = 30.0) -> dict[str, Any]:
             stub = se_pb.control_pb2_grpc.ControlServiceStub(channel)
             reply = stub.GetLoad(se_pb.control_pb2.GetLoadRequest(), timeout=timeout)
         out = MessageToDict(reply, preserving_proto_field_name=True)
-        out["running_requests"] = int(reply.running_requests)
-        out["queued_requests"] = int(reply.queued_requests)
+        # Prefer active session inflight_handles when lower than the last step-loop snapshot:
+        # custom engines (e.g. dsv4) only refresh Engine::load() at scheduler step boundaries,
+        # so after all requests finish or abort the step snapshot can retain stale non-zero counts
+        # while inflight_handles drops to 0 immediately.
+        inflight = int(reply.inflight_handles)
+        queued = min(int(reply.queued_requests), inflight)
+        running = min(int(reply.running_requests), inflight - queued) if inflight > 0 else 0
+        if inflight > 0 and running + queued < inflight:
+            running = inflight - queued
+        out["running_requests"] = running
+        out["queued_requests"] = queued
+        out["inflight_handles"] = inflight
         out["attributes"] = {k: float(v) for k, v in _serve_engine_load_counters(reply).items()}
         return out
     with grpc.insecure_channel(endpoint) as channel:

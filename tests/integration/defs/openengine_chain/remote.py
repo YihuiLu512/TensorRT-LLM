@@ -88,8 +88,10 @@ def launch_for_remote_server(
                 "serves no disaggregated worker (it refuses kv.session)"
             )
         strict = chain != cv.CHAIN_NONE
-        if role is None and not is_disagg_worker(
-            parse_serve_command(launch_cmd, strict).args, strict
+        if (
+            role is None
+            and not env.get("TRTLLM_DISAGG_ROLE")
+            and not is_disagg_worker(parse_serve_command(launch_cmd, strict).args, strict)
         ):
             return launch_disagg_topology(launch_cmd, env=env, sink=sink, chain=chain)
         if chain == cv.CHAIN_NONE:
