@@ -1,12 +1,12 @@
 {
   "contract": "trtllm.serve_engine.v1",
   "files": {
-    "trtllm/serve_engine/v1/capabilities.proto": "dba049431371e03ee208333608022edfe0d9a716de406205cef6baf0b1a2e222",
-    "trtllm/serve_engine/v1/common.proto": "47cfa5345e08c4af7285612dd89467f0f0a7d59c4c6f4bdaa7453ed47f5307b8",
+    "trtllm/serve_engine/v1/capabilities.proto": "a43c0775dc1c31490ecd8fdee0e78d9afddaead2cdb60941e46df6b93d60d6fd",
+    "trtllm/serve_engine/v1/common.proto": "828eef39258398c0387f5bcf6bf6933276195f3b59be3945a8d1c998d5a793b3",
     "trtllm/serve_engine/v1/control.proto": "cf47c060ebcba9826a96a2d843de3217cef045e4577d7b4a34ff81e044287a1f",
-    "trtllm/serve_engine/v1/disagg.proto": "bc5bf1be1f64eae7f4eab424b45ad38aa93172b90a8fa8ab94d33185163e3d17",
-    "trtllm/serve_engine/v1/output.proto": "22e5b86a07ceca1ceb911fea93cd22b9dae67fa595e8f0ee515d8a9c7176e59c",
-    "trtllm/serve_engine/v1/request.proto": "97d046c7c1593e764b965f942e0f1c059fd4b64259af451fbefaf9602e74e594",
+    "trtllm/serve_engine/v1/disagg.proto": "b57a21100e845d937f387ce361f2a68eba9cf8fc3e864121ea3a97ce3b3d2272",
+    "trtllm/serve_engine/v1/output.proto": "b5b6b806b89054e9e06caa79f4d485b3a3106c760c7854ab6bfb6c6586ce0070",
+    "trtllm/serve_engine/v1/request.proto": "c0307f5f73a73f2a513e3bc1722d2d1814c15af5cbbbb3ab94564aebc061d63c",
     "trtllm/serve_engine/v1/session.proto": "efcafd00f5593a7b28fb7e08a04d87794e372d015f0320379cfb8793af452202",
     "trtllm/serve_engine/v1/stats.proto": "334736bdc4534664a0a3e086c4fc239ce0bb9cf5c1d69218cf267400e842071c"
   },
@@ -22,5 +22,5 @@
     "grpcio": "1.67.1",
     "protobuf": "5.27.2"
   },
-  "tree_digest": "sha256-tree-v1:b4ef2b60924102e049ac1070bb7a3e0d8395779fc672c47db6689db5d4e1df53"
+  "tree_digest": "sha256-tree-v1:aa837227135f2c2dd935bfde0245e4ad24efa23f51839f27e7bcb1a6acd7fad5"
 }

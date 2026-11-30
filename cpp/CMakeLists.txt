@@ -56,9 +56,6 @@ set(TRTLLM_MODELING_V2_TARGETS
       "modeling_v2 native targets to build: all, none, or a list of <family>/<target> globs"
 )
 option(BUILD_MICRO_BENCHMARKS "Build C++ micro benchmarks" OFF)
-option(BUILD_OPENENGINE_HOST
-       "Build trtllm-openengine-host (needs gRPC C++, fetched when not found)"
-       OFF)
 option(NVTX_DISABLE "Disable all NVTX features" ON)
 option(WARNING_IS_ERROR "Treat all warnings as errors" OFF)
 option(FAST_BUILD "Skip compiling some kernels to accelerate compiling" OFF)
@@ -93,6 +90,10 @@ option(USING_OSS_CUTLASS_MOE_GEMM "Using open sourced Cutlass moe gemm kernel"
 option(USING_OSS_CUTLASS_ALLREDUCE_GEMM
        "Using open sourced Cutlass AR gemm kernel" ON)
 option(SKIP_SOFTMAX_STAT "Enable Statistics of Skip-Softmax" OFF)
+option(
+  BUILD_SERVE_ENGINE_NATIVE
+  "Build rank-0 native C++ gRPC Callback server for trtllm.serve_engine.v1 into nanobind"
+  OFF)
 
 message(STATUS "ENABLE_NVSHMEM is ${ENABLE_NVSHMEM}")
 

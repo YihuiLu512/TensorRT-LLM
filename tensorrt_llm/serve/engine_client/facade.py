@@ -48,6 +48,7 @@ from .frame_decoder import DecodedPromptLogprobs, DecodedRow, finish_reason_to_s
 from .handoff import signed_handoff_to_disaggregated_params
 from .request_mapper import MappedRequest, RequestMapper
 from .session import RequestStream, SessionClient
+from .thinking_budget import BudgetTrigger, ThinkingBudgetMonitor, ThinkingBudgetSpec
 
 __all__ = [
     "DEFAULT_CONTROL_TIMEOUT_S",
@@ -619,6 +620,31 @@ class ServeEngineRequestOutput:
         self._selected_outputs: list[Any] | None = None
         self._aborted = False
         self._stream_finished = False
+
+        # Client-side thinking_token_budget monitor (Scheme A: CancelBatch + append end_tokens + continue).
+        # Active for AGGREGATED and GENERATION_ONLY (disagg gen leg); CONTEXT_ONLY produces no decoded text stream.
+        self._thinking_spec: ThinkingBudgetSpec | None = (
+            mapped.thinking_budget_spec if mapped is not None else None
+        )
+        self._thinking_monitor: ThinkingBudgetMonitor | None = (
+            ThinkingBudgetMonitor(self._thinking_spec, self.prompt_token_ids)
+            if (
+                self._thinking_spec is not None
+                and mapped is not None
+                and int(mapped.request.phase)
+                in (pb.common_pb2.PHASE_AGGREGATED, pb.common_pb2.PHASE_GENERATION_ONLY)
+            )
+            else None
+        )
+        self._thinking_continuations: int = 0
+        self._thinking_overshoot_tokens: int = 0
+        self._thinking_leg_base_gen_len: int = 0
+        self._thinking_leg_max_tokens: int | None = (
+            int(mapped.request.stop.max_tokens)
+            if (mapped is not None and mapped.request.stop.HasField("max_tokens"))
+            else None
+        )
+
         self._pp_session: Any = None
         self._pp_results: asyncio.Queue[Any] | None = None
         self._pp_tasks: list[asyncio.Task[Any]] = []
@@ -655,7 +681,19 @@ class ServeEngineRequestOutput:
         self._mapped = mapped
         self._stream = stream
         self.prompt_token_ids = list(mapped.request.prompt_tokens)
-        self._streaming = bool(mapped.request.streaming)
+        self._thinking_spec = mapped.thinking_budget_spec
+        if self._thinking_spec is not None and int(mapped.request.phase) in (
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+        ):
+            self._thinking_monitor = ThinkingBudgetMonitor(
+                self._thinking_spec, self.prompt_token_ids
+            )
+            self._thinking_leg_max_tokens = (
+                int(mapped.request.stop.max_tokens)
+                if mapped.request.stop.HasField("max_tokens")
+                else None
+            )
         self._stop_entries = mapped.stop_sequence_entries
         self._stop_strs = [lbl for lbl, _ in self._stop_entries if isinstance(lbl, str)]
         if self._stop_strs:
@@ -721,7 +759,46 @@ class ServeEngineRequestOutput:
         assert self._pp_session is not None
         assert self._pp_results is not None
         try:
-            async for row in self._stream:
+            while True:
+                try:
+                    row = await self._stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                if (
+                    self._thinking_monitor is not None
+                    and row.seq == 0
+                    and row.tokens
+                    and row.replace_from == wire_codec.NO_REPLACE_FROM
+                ):
+                    trigger = self._thinking_monitor.check_step(row.tokens)
+                    if trigger is not None:
+                        self._snapshot_diffs()
+                        emitted, continued = self._apply_thinking_budget_continuation(row, trigger)
+                        if emitted:
+                            self._pp_session.send(
+                                TokenDelta(
+                                    output_index=row.seq,
+                                    token_ids=tuple(int(t) for t in emitted),
+                                    logprobs=None,
+                                )
+                            )
+                        if not continued:
+                            out = self._all_outputs.get(row.seq)
+                            self._pp_session.send(
+                                OutputFinished(
+                                    output_index=row.seq,
+                                    reason="length",
+                                    usage=Usage(
+                                        prompt_tokens=len(self.prompt_token_ids),
+                                        completion_tokens=len(out.token_ids)
+                                        if out is not None
+                                        else 0,
+                                        cached_prompt_tokens=self.cached_tokens,
+                                    ),
+                                )
+                            )
+                            break
+                        continue
                 # Mirror lightweight request-level state on self for metrics & disagg inspection,
                 # without setting self.finished early (drained by __anext__ from _pp_results).
                 self._apply_decoded_row(row, mark_finished=False)
@@ -897,6 +974,88 @@ class ServeEngineRequestOutput:
             out._last_token_ids_len = len(out.token_ids)
             out._last_logprobs_len = len(out.logprobs)
 
+    def _apply_thinking_budget_continuation(
+        self, row: DecodedRow, trigger: BudgetTrigger
+    ) -> tuple[list[int], bool]:
+        """Cancel the current leg, keep exact pre-budget tokens + closing tag, and submit continuation.
+
+        Returns ``(emitted_tokens_for_caller, did_continue)``.
+        """
+        assert self._mapped is not None and self._stream is not None
+        assert self._facade._session is not None and self._thinking_monitor is not None
+
+        self._thinking_overshoot_tokens += trigger.overshoot_tokens
+        out, detok = self._ensure_seq(row.seq)
+
+        # Tokens emitted in this leg prior to the current row:
+        prev_leg_gen = len(out.token_ids) - self._thinking_leg_base_gen_len
+        keep_from_row = max(0, trigger.keep_generated_len - prev_leg_gen)
+        kept_row_tokens = list(row.tokens[:keep_from_row])
+        injected = list(trigger.append_end_tokens)
+        emitted = kept_row_tokens + injected
+
+        # Apply only kept_row_tokens + injected end tag onto caller-visible output & detokenizer.
+        if emitted:
+            out.token_ids.extend(emitted)
+            if row.lp_sampled is not None:
+                for i in range(min(len(kept_row_tokens), len(row.lp_sampled))):
+                    out.logprobs.append(
+                        _format_token_logprob(
+                            kept_row_tokens[i],
+                            row.lp_sampled[i],
+                            row.lp_rank[i] if row.lp_rank is not None else None,
+                            row.lp_topk[i] if row.lp_topk is not None else None,
+                            simple=self._logprobs_simple,
+                        )
+                    )
+                for tok in injected:
+                    out.logprobs.append(
+                        _format_token_logprob(tok, 0.0, None, None, simple=self._logprobs_simple)
+                    )
+            out.text = detok.step(emitted)
+
+        # Cancel in-flight leg unless it already reached terminal state on this row.
+        if not row.is_request_done:
+            self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+
+        # Compute remaining max_tokens budget after emitting the kept tokens + closing tag.
+        total_generated = len(out.token_ids)
+        remaining_max: int | None = None
+        if self._thinking_leg_max_tokens is not None:
+            remaining_max = self._thinking_leg_max_tokens - total_generated
+            if remaining_max <= 0:
+                out.finish_reason = "length"
+                out.text = detok.finish()
+                self._stream_finished = True
+                self._finalize_request(mark_finished=True)
+                return emitted, False
+
+        # Submit continuation leg with extended prompt = original_prompt + out.token_ids.
+        # For disagg GENERATION_ONLY leg 1, leg 2 runs as a fresh AGGREGATED request on this
+        # gen/agg worker (or hits prefix cache on the same instance) since the original KV handoff
+        # is one-shot; strip disagg handoff fields so the engine validates leg 2 cleanly.
+        cont_prompt = list(self.prompt_token_ids) + list(out.token_ids)
+        cont_req = pb.request_pb2.Request()
+        cont_req.CopyFrom(self._mapped.request)
+        if int(cont_req.phase) == pb.common_pb2.PHASE_GENERATION_ONLY:
+            cont_req.phase = pb.common_pb2.PHASE_AGGREGATED
+            cont_req.ClearField("disagg")
+        cont_req.handle = self._facade._session.allocate_handle()
+        del cont_req.prompt_tokens[:]
+        cont_req.prompt_tokens.extend(cont_prompt)
+        if remaining_max is not None:
+            cont_req.stop.max_tokens = remaining_max
+        if cont_req.stop.HasField("min_tokens"):
+            rem_min = max(0, int(cont_req.stop.min_tokens) - total_generated)
+            cont_req.stop.min_tokens = rem_min
+
+        self._thinking_continuations += 1
+        self._thinking_leg_base_gen_len = total_generated
+        self._thinking_monitor.reset_for_continuation(cont_prompt)
+        self._stream = self._facade._session.submit(cont_req, validate=False)
+        self._facade._record_generate_sent(int(cont_req.phase))
+        return emitted, True
+
     async def __anext__(self) -> ServeEngineRequestOutput:
         if self.finished:
             raise StopAsyncIteration
@@ -941,6 +1100,22 @@ class ServeEngineRequestOutput:
         try:
             while True:
                 row = await self._stream.__anext__()
+                if (
+                    self._thinking_monitor is not None
+                    and row.seq == 0
+                    and row.tokens
+                    and row.replace_from == wire_codec.NO_REPLACE_FROM
+                ):
+                    trigger = self._thinking_monitor.check_step(row.tokens)
+                    if trigger is not None:
+                        self._snapshot_diffs()
+                        emitted, continued = self._apply_thinking_budget_continuation(row, trigger)
+                        if self.finished:
+                            return self
+                        if emitted and self._streaming:
+                            return self
+                        if continued:
+                            continue
                 changed = self._apply_decoded_row(row)
                 if self.finished:
                     return self
@@ -963,15 +1138,19 @@ class ServeEngineRequestOutput:
         self._snapshot_diffs()
         out, detok = self._ensure_seq(row.seq)
 
-        if row.cached_tokens:
-            self.cached_tokens = max(self.cached_tokens, row.cached_tokens)
+        if self._thinking_continuations == 0:
+            if row.cached_tokens:
+                self.cached_tokens = max(self.cached_tokens, row.cached_tokens)
         if row.decoding_iter:
             self.decoding_iter = max(self.decoding_iter, row.decoding_iter)
         if row.cum_logprob is not None and not math.isnan(row.cum_logprob):
             out.cumulative_logprob = float(row.cum_logprob)
 
         # PromptInfo (PI-01..PI-07)
-        if row.prompt_info is not None:
+        # During Scheme-A thinking_token_budget continuation (leg 2+), the engine echoes back
+        # the extended prompt (original_prompt + leg-1 tokens); keep the original caller prompt
+        # so reported usage.prompt_tokens remains accurate.
+        if row.prompt_info is not None and self._thinking_continuations == 0:
             pi = row.prompt_info
             if pi.expanded_prompt_tokens:
                 self.prompt_token_ids = [int(t) for t in pi.expanded_prompt_tokens]
@@ -1090,7 +1269,7 @@ class ServeEngineRequestOutput:
         return True
 
     def _apply_final_info(self, out: Any, fi: Any, time_breakdown: Any) -> None:
-        if fi.HasField("usage"):
+        if fi.HasField("usage") and self._thinking_continuations == 0:
             if fi.usage.cached_tokens:
                 self.cached_tokens = max(self.cached_tokens, int(fi.usage.cached_tokens))
         if fi.HasField("decoding"):
@@ -1804,12 +1983,6 @@ class ServeEngineLLM:
                     ]
                 if sched_compat:
                     extra_compat["trtllm.scheduling"] = sched_compat
-            if req.HasField("thinking_budget"):
-                extra_compat["trtllm.thinking_token_budget"] = {
-                    "budget": int(req.thinking_budget.budget),
-                    "start_token_ids": list(req.thinking_budget.start_tokens),
-                    "end_token_ids": list(req.thinking_budget.end_tokens),
-                }
             if extra_compat:
                 record["extra"] = extra_compat
             if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
@@ -2034,6 +2207,7 @@ class ServeEngineLLM:
         logit_bias: Mapping[Any, Any] | None = None,
         logits_processor_names: Sequence[str] | None = None,
         reasoning_parser: str | None = None,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
         tokenizer: Any = None,
         prompt_adapter_request: Any = None,
         openengine_handoff_attributes: str | None = None,
@@ -2076,6 +2250,7 @@ class ServeEngineLLM:
             logit_bias=logit_bias,
             logits_processor_names=logits_processor_names,
             reasoning_parser=reasoning_parser,
+            chat_template_kwargs=chat_template_kwargs,
             tokenizer=tokenizer,
             prompt_adapter_request=prompt_adapter_request,
             return_expanded_prompt=return_expanded_prompt,
@@ -2131,6 +2306,7 @@ class ServeEngineLLM:
             stream=stream,
             disaggregated_params=disaggregated_params,
             _postproc_params=_postproc_params,
+            streaming=streaming,
         )
 
     async def agenerate(
@@ -2168,6 +2344,7 @@ class ServeEngineLLM:
             stream=stream,
             disaggregated_params=kwargs.get("disaggregated_params"),
             _postproc_params=kwargs.get("_postproc_params"),
+            streaming=bool(kwargs.get("streaming", False)),
         )
 
     # --- Stats, KV events, Transceiver state, Admin ---------------------------

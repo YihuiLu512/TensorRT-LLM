@@ -39,7 +39,7 @@ KV_TRANSFER_MODE_GDS: KvTransferMode
 KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK: KvTransferMode
 
 class Request(_message.Message):
-    __slots__ = ("handle", "request_id", "prompt_tokens", "encoder_input_tokens", "phase", "streaming", "queue_age_us", "mm", "sampling", "stop", "output", "thinking_budget", "logits_processors", "guided", "lora", "sched", "kv", "trace", "disagg")
+    __slots__ = ("handle", "request_id", "prompt_tokens", "encoder_input_tokens", "phase", "streaming", "queue_age_us", "mm", "sampling", "stop", "output", "logits_processors", "guided", "lora", "sched", "kv", "trace", "disagg")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     PROMPT_TOKENS_FIELD_NUMBER: _ClassVar[int]
@@ -51,7 +51,6 @@ class Request(_message.Message):
     SAMPLING_FIELD_NUMBER: _ClassVar[int]
     STOP_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
-    THINKING_BUDGET_FIELD_NUMBER: _ClassVar[int]
     LOGITS_PROCESSORS_FIELD_NUMBER: _ClassVar[int]
     GUIDED_FIELD_NUMBER: _ClassVar[int]
     LORA_FIELD_NUMBER: _ClassVar[int]
@@ -70,7 +69,6 @@ class Request(_message.Message):
     sampling: SamplingParams
     stop: StopParams
     output: OutputOptions
-    thinking_budget: ThinkingBudget
     logits_processors: _containers.RepeatedScalarFieldContainer[str]
     guided: GuidedDecoding
     lora: LoraRef
@@ -78,7 +76,7 @@ class Request(_message.Message):
     kv: KvParams
     trace: TraceContext
     disagg: DisaggParams
-    def __init__(self, handle: _Optional[int] = ..., request_id: _Optional[str] = ..., prompt_tokens: _Optional[_Iterable[int]] = ..., encoder_input_tokens: _Optional[_Iterable[int]] = ..., phase: _Optional[_Union[_common_pb2.Phase, str]] = ..., streaming: bool = ..., queue_age_us: _Optional[int] = ..., mm: _Optional[_Union[MultimodalInput, _Mapping]] = ..., sampling: _Optional[_Union[SamplingParams, _Mapping]] = ..., stop: _Optional[_Union[StopParams, _Mapping]] = ..., output: _Optional[_Union[OutputOptions, _Mapping]] = ..., thinking_budget: _Optional[_Union[ThinkingBudget, _Mapping]] = ..., logits_processors: _Optional[_Iterable[str]] = ..., guided: _Optional[_Union[GuidedDecoding, _Mapping]] = ..., lora: _Optional[_Union[LoraRef, _Mapping]] = ..., sched: _Optional[_Union[SchedulingParams, _Mapping]] = ..., kv: _Optional[_Union[KvParams, _Mapping]] = ..., trace: _Optional[_Union[TraceContext, _Mapping]] = ..., disagg: _Optional[_Union[DisaggParams, _Mapping]] = ...) -> None: ...
+    def __init__(self, handle: _Optional[int] = ..., request_id: _Optional[str] = ..., prompt_tokens: _Optional[_Iterable[int]] = ..., encoder_input_tokens: _Optional[_Iterable[int]] = ..., phase: _Optional[_Union[_common_pb2.Phase, str]] = ..., streaming: bool = ..., queue_age_us: _Optional[int] = ..., mm: _Optional[_Union[MultimodalInput, _Mapping]] = ..., sampling: _Optional[_Union[SamplingParams, _Mapping]] = ..., stop: _Optional[_Union[StopParams, _Mapping]] = ..., output: _Optional[_Union[OutputOptions, _Mapping]] = ..., logits_processors: _Optional[_Iterable[str]] = ..., guided: _Optional[_Union[GuidedDecoding, _Mapping]] = ..., lora: _Optional[_Union[LoraRef, _Mapping]] = ..., sched: _Optional[_Union[SchedulingParams, _Mapping]] = ..., kv: _Optional[_Union[KvParams, _Mapping]] = ..., trace: _Optional[_Union[TraceContext, _Mapping]] = ..., disagg: _Optional[_Union[DisaggParams, _Mapping]] = ...) -> None: ...
 
 class MediaItem(_message.Message):
     __slots__ = ("modality", "url", "data", "blob", "mime_type", "uuid", "placeholder_index")
@@ -301,16 +299,6 @@ class OutputOptions(_message.Message):
     metrics: MetricsRequest
     return_expanded_prompt: bool
     def __init__(self, logprobs: _Optional[int] = ..., logprob_rank: bool = ..., prompt_logprobs: _Optional[int] = ..., tensors: _Optional[_Union[TensorOutputRequest, _Mapping]] = ..., metrics: _Optional[_Union[MetricsRequest, _Mapping]] = ..., return_expanded_prompt: bool = ...) -> None: ...
-
-class ThinkingBudget(_message.Message):
-    __slots__ = ("budget", "start_tokens", "end_tokens")
-    BUDGET_FIELD_NUMBER: _ClassVar[int]
-    START_TOKENS_FIELD_NUMBER: _ClassVar[int]
-    END_TOKENS_FIELD_NUMBER: _ClassVar[int]
-    budget: int
-    start_tokens: _containers.RepeatedScalarFieldContainer[int]
-    end_tokens: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, budget: _Optional[int] = ..., start_tokens: _Optional[_Iterable[int]] = ..., end_tokens: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class ChoiceList(_message.Message):
     __slots__ = ("choices",)

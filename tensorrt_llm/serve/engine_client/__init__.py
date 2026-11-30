@@ -28,10 +28,13 @@ __all__ = [
     "ServeEngineLLM",
     "ServeEngineRequestOutput",
     "SessionClient",
+    "ThinkingBudgetMonitor",
+    "ThinkingBudgetSpec",
     "adapt_server",
     "disaggregated_params_to_proto",
     "launch_engine_client_server",
     "launch_frontends",
+    "resolve_thinking_budget_spec",
     "signed_handoff_to_disaggregated_params",
 ]
 
@@ -52,10 +55,13 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "ServeEngineLLM": (".facade", "ServeEngineLLM"),
     "ServeEngineRequestOutput": (".facade", "ServeEngineRequestOutput"),
     "SessionClient": (".session", "SessionClient"),
+    "ThinkingBudgetMonitor": (".thinking_budget", "ThinkingBudgetMonitor"),
+    "ThinkingBudgetSpec": (".thinking_budget", "ThinkingBudgetSpec"),
     "adapt_server": (".launch", "adapt_server"),
     "disaggregated_params_to_proto": (".handoff", "disaggregated_params_to_proto"),
     "launch_engine_client_server": (".launch", "launch_engine_client_server"),
     "launch_frontends": (".multi_frontend", "launch_frontends"),
+    "resolve_thinking_budget_spec": (".thinking_budget", "resolve_thinking_budget_spec"),
     "signed_handoff_to_disaggregated_params": (
         ".handoff",
         "signed_handoff_to_disaggregated_params",

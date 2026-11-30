@@ -273,14 +273,15 @@ message MetricsCapabilities {
   bool request_stats = 7;
 }
 
-// [CAP-09] 处理器能力（REQ-52 / REQ-53，NF-46 / NF-177）。
+// [CAP-09] 处理器能力（REQ-53，NF-177；thinking_budget 已于 11-30 移至客户端公共层，号段 1 保留）。
 message ProcessorCapabilities {
-  bool thinking_budget = 1;
+  reserved 1;
+  reserved "thinking_budget";
   // 引擎初始化时注册的批量 logits 处理器名集合（REQ-53 只能引用其中的名字）。
   repeated string registered_names = 2;
 }
 
-// [CAP-10] 约束解码种类枚举（与 REQ-54 GuidedDecoding.kind 一一对应；数值同 C ABI trtllm_abi_guided_kind）。
+// [CAP-10] 约束解码种类枚举（与 REQ-54 GuidedDecoding.kind 一一对应）。
 enum GuidedDecodingKind {
   GUIDED_DECODING_KIND_UNSPECIFIED = 0;
   GUIDED_DECODING_KIND_JSON_SCHEMA = 1;
@@ -317,7 +318,7 @@ message LoraCapabilities {
   repeated LoraAdapterInfo loaded = 6;
 }
 
-// [CAP-12] 媒体来源类型（与 REQ-11 MediaItem.source 一一对应；数值同 C ABI trtllm_abi_media_source）。
+// [CAP-12] 媒体来源类型（与 REQ-11 MediaItem.source 一一对应）。
 enum MediaSourceKind {
   MEDIA_SOURCE_KIND_UNSPECIFIED = 0;
   MEDIA_SOURCE_KIND_URL = 1;
@@ -325,7 +326,7 @@ enum MediaSourceKind {
   MEDIA_SOURCE_KIND_BLOB = 3;
 }
 
-// [CAP-12] 预处理模型输入值类型（与 REQ-15 ModelInput.value 一一对应；数值同 C ABI trtllm_abi_model_input_kind）。
+// [CAP-12] 预处理模型输入值类型（与 REQ-15 ModelInput.value 一一对应）。
 enum ModelInputValueKind {
   MODEL_INPUT_VALUE_KIND_UNSPECIFIED = 0;
   MODEL_INPUT_VALUE_KIND_TENSOR = 1;

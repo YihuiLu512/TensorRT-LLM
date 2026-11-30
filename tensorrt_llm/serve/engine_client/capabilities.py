@@ -539,10 +539,7 @@ class CapabilityCache:
         # Output options (REQ-47..51, REQ-56 / CAP-06, CAP-07, CAP-08)
         self._validate_output_options(req)
 
-        # Thinking budget & logits_processors (REQ-52, REQ-53 / CAP-09)
-        if req.HasField("thinking_budget"):
-            if not (caps.HasField("proc") and caps.proc.thinking_budget):
-                raise ValueError("thinking_budget is not supported by this engine")
+        # Named logits_processors (REQ-53 / CAP-09; thinking_budget runs in client common layer)
         if req.logits_processors:
             registered = set(caps.proc.registered_names) if caps.HasField("proc") else set()
             for name in req.logits_processors:

@@ -26,7 +26,3 @@ add_subdirectory(kernels)
 add_subdirectory(multi_gpu)
 add_subdirectory(runtime)
 add_subdirectory(thop)
-
-if(BUILD_OPENENGINE_HOST)
-  add_subdirectory(openengine_host)
-endif()

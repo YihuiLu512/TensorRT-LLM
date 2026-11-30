@@ -22,6 +22,7 @@ from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
 from .blobs import BlobClient
 from .capabilities import CapabilityCache
 from .handoff import disaggregated_params_to_proto
+from .thinking_budget import ThinkingBudgetSpec, resolve_thinking_budget_spec
 
 __all__ = [
     "KV_HINTS_MAX_BYTES_DEFAULT",
@@ -70,6 +71,9 @@ class MappedRequest:
     )
     # Keepalive refs for CUDA_IPC / SHM tensors attached to this request
     tensor_keepalives: list[Any] = dataclasses.field(default_factory=list)
+    # Client-side thinking_token_budget spec (Scheme A: enforced in client common layer,
+    # never sent on the wire protocol).
+    thinking_budget_spec: ThinkingBudgetSpec | None = None
 
 
 def _encode_text_no_special(tokenizer: Any, text: str) -> list[int]:
@@ -266,6 +270,7 @@ class RequestMapper:
         logit_bias: Mapping[Any, Any] | None = None,
         logits_processor_names: Sequence[str] | None = None,
         reasoning_parser: str | None = None,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
         tokenizer: Any | None = None,
         prompt_adapter_request: Any | None = None,
         return_expanded_prompt: bool = False,
@@ -376,10 +381,21 @@ class RequestMapper:
             return_decoding_stats=return_decoding_stats,
         )
 
-        # ThinkingBudget (REQ-52)
-        self._fill_thinking_budget(
-            req, sp, tok, reasoning_parser=reasoning_parser or self._reasoning_parser
+        # Client-side thinking_token_budget (Scheme A: validated and kept on MappedRequest,
+        # never placed on the wire Request; enforced by cancel-and-continue in the client layer).
+        thinking_budget_spec = resolve_thinking_budget_spec(
+            sp,
+            tok,
+            reasoning_parser=reasoning_parser or self._reasoning_parser,
+            chat_template_kwargs=dict(chat_template_kwargs)
+            if isinstance(chat_template_kwargs, Mapping)
+            else None,
         )
+        if thinking_budget_spec is not None and not req.streaming:
+            # Stream tokens incrementally from the engine so the client monitor can cancel
+            # promptly upon hitting the budget; ServeEngineRequestOutput preserves the
+            # caller's non-streaming external behavior.
+            req.streaming = True
 
         # Named logits_processors (REQ-53)
         if logits_processor_names:
@@ -424,6 +440,7 @@ class RequestMapper:
             request=req,
             stop_sequence_entries=stop_entries,
             tensor_keepalives=keepalives,
+            thinking_budget_spec=thinking_budget_spec,
         )
 
     def _fill_sampling(
@@ -677,49 +694,6 @@ class RequestMapper:
 
         if any_set:
             req.output.CopyFrom(out)
-
-    def _fill_thinking_budget(
-        self,
-        req: Any,
-        sp: Any | None,
-        tokenizer: Any,
-        *,
-        reasoning_parser: str | None,
-    ) -> None:
-        if sp is None:
-            return
-        budget = getattr(sp, "thinking_token_budget", None)
-        if budget is None or budget == -1:
-            return
-        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
-            raise ValueError(f"thinking_token_budget must be a non-negative int, got {budget!r}")
-
-        # Allow explicit boundary token overrides on sampling_params or resolve via reasoning parser
-        start_ids = getattr(sp, "_thinking_start_token_ids", None)
-        end_ids = getattr(sp, "_thinking_end_token_ids", None)
-        if start_ids is None or end_ids is None:
-            if not reasoning_parser:
-                raise ValueError("thinking_token_budget requires a configured reasoning_parser")
-            if tokenizer is None:
-                raise ValueError("thinking_token_budget requires a tokenizer")
-            from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
-            from tensorrt_llm.llmapi.thinking_budget import (
-                _encode_token_ids,
-                _get_reasoning_boundary,
-            )
-
-            parser = ReasoningParserFactory.create_reasoning_parser(reasoning_parser, None)
-            start_ids = list(_encode_token_ids(tokenizer, _get_reasoning_boundary(parser, "start")))
-            end_ids = list(_encode_token_ids(tokenizer, _get_reasoning_boundary(parser, "end")))
-        if not start_ids or not end_ids:
-            raise ValueError("thinking_budget start_tokens and end_tokens must be non-empty")
-        req.thinking_budget.CopyFrom(
-            pb.request_pb2.ThinkingBudget(
-                budget=int(budget),
-                start_tokens=[int(t) for t in start_ids],
-                end_tokens=[int(t) for t in end_ids],
-            )
-        )
 
     def _fill_guided(self, req: Any, sp: Any | None) -> None:
         if sp is None:

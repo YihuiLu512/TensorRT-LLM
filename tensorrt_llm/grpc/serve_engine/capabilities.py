@@ -527,16 +527,64 @@ class CapabilitiesBuilder:
             hf_cfg = getattr(llm, "_hf_model_config", None)
             if hf_cfg is None:
                 hf_cfg = getattr(getattr(llm, "input_processor", None), "config", None)
-            for _cfg_attr in (
-                "max_position_embeddings",
-                "n_positions",
-                "max_seq_len",
-                "seq_length",
-            ):
-                _cand = getattr(hf_cfg, _cfg_attr, None) if hf_cfg is not None else None
+            cfg_candidates = []
+            if hf_cfg is not None:
+                cfg_candidates.append(hf_cfg)
+                for _sub_name in ("text_config", "llm_config", "language_config"):
+                    _sub = getattr(hf_cfg, _sub_name, None)
+                    if _sub is not None:
+                        cfg_candidates.append(_sub)
+            for _cfg_obj in cfg_candidates:
+                for _cfg_attr in (
+                    "max_position_embeddings",
+                    "n_positions",
+                    "max_seq_len",
+                    "seq_length",
+                ):
+                    _cand = getattr(_cfg_obj, _cfg_attr, None)
+                    if _cand is not None and int(_cand) > 0:
+                        raw_max_seq_len = int(_cand)
+                        break
+                if raw_max_seq_len is not None and int(raw_max_seq_len) > 0:
+                    break
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            # Fallback to executor/model_engine inferred max_seq_len if available
+            _exec = getattr(llm, "_executor", None)
+            for _obj in (llm, _exec, getattr(_exec, "engine", None)):
+                _cand = getattr(_obj, "max_seq_len", None)
                 if _cand is not None and int(_cand) > 0:
                     raw_max_seq_len = int(_cand)
                     break
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            # Also try reading config.json from model_dir when _hf_model_config is absent
+            _mdir = getattr(args, "model", None) or getattr(llm, "_model", None) or self._model_name
+            if _mdir and os.path.isdir(str(_mdir)):
+                _cfg_path = Path(str(_mdir)) / "config.json"
+                if _cfg_path.is_file():
+                    try:
+                        _raw = json.loads(_cfg_path.read_text(encoding="utf-8"))
+                        if isinstance(_raw, dict):
+                            for _d in (
+                                _raw,
+                                _raw.get("text_config"),
+                                _raw.get("llm_config"),
+                            ):
+                                if not isinstance(_d, dict):
+                                    continue
+                                for _k in (
+                                    "max_position_embeddings",
+                                    "n_positions",
+                                    "max_seq_len",
+                                    "seq_length",
+                                ):
+                                    _v = _d.get(_k)
+                                    if isinstance(_v, int) and not isinstance(_v, bool) and _v > 0:
+                                        raw_max_seq_len = _v
+                                        break
+                                if raw_max_seq_len is not None and int(raw_max_seq_len) > 0:
+                                    break
+                    except (OSError, ValueError):
+                        pass
         max_seq_len = _positive_int(raw_max_seq_len, 0)
         max_num_tokens = _positive_int(getattr(args, "max_num_tokens", None), 8192)
         max_batch_size = _positive_int(getattr(args, "max_batch_size", None), 256)
@@ -817,7 +865,7 @@ class CapabilitiesBuilder:
             request_stats=bool(getattr(args, "enable_iter_req_stats", False)),
         )
 
-        # CAP-09 ProcessorCapabilities
+        # CAP-09 ProcessorCapabilities (thinking_budget moved to client common layer)
         reg_names = list(self._registered_logits_processors)
         if not reg_names:
             blp_names = getattr(llm, "registered_logits_processors", None)
@@ -825,9 +873,7 @@ class CapabilitiesBuilder:
                 reg_names = [str(n) for n in blp_names]
             elif getattr(args, "batched_logits_processor", None) is not None:
                 reg_names = ["default"]
-        thinking_supported = vocab_size > 0 and spec_cfg is None
         cap_proc = pb.capabilities_pb2.ProcessorCapabilities(
-            thinking_budget=thinking_supported,
             registered_names=reg_names,
         )
 
@@ -2131,22 +2177,8 @@ def validate_request(
                     field="output.return_expanded_prompt",
                 )
 
-    # 9. ThinkingBudget & logits_processors (REQ-52, REQ-53, CAP-09).
+    # 9. Named logits_processors (REQ-53, CAP-09).
     cap_proc = capabilities.proc if capabilities.HasField("proc") else None
-    if req.HasField("thinking_budget"):
-        if cap_proc is None or not cap_proc.thinking_budget:
-            return _err(
-                EC.ERROR_CODE_UNSUPPORTED,
-                "thinking_budget is not supported by this engine",
-                field="thinking_budget",
-            )
-        tb = req.thinking_budget
-        if not tb.start_tokens or not tb.end_tokens:
-            return _err(
-                EC.ERROR_CODE_INVALID_ARGUMENT,
-                "thinking_budget.start_tokens and end_tokens must be non-empty",
-                field="thinking_budget",
-            )
     if req.logits_processors:
         allowed_procs = set(cap_proc.registered_names) if cap_proc is not None else set()
         for pname in req.logits_processors:

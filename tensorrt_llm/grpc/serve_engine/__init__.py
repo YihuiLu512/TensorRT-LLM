@@ -16,6 +16,7 @@ from .capabilities import (
 )
 from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import ServeEngineHealthServicer, health_state_to_grpc_status
+from .native_server import NativeServeEngineTransport, is_native_available, load_native_module
 from .request_mapper import MappedRequest, RequestMapper, map_request
 from .server import ServeEngineServer, launch_serve_engine_server
 from .session_servicer import SessionServiceServicer
@@ -29,6 +30,7 @@ __all__ = [
     "DEFAULT_SESSION_LIMITS",
     "LoraRegistry",
     "MappedRequest",
+    "NativeServeEngineTransport",
     "RequestMapper",
     "ServeEngineHealthServicer",
     "ServeEngineServer",
@@ -38,7 +40,9 @@ __all__ = [
     "compute_tokenizer_fingerprint_pb",
     "filter_capabilities_for_minor",
     "health_state_to_grpc_status",
+    "is_native_available",
     "launch_serve_engine_server",
+    "load_native_module",
     "map_request",
     "validate_request",
 ]

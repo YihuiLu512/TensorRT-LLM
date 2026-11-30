@@ -46,7 +46,11 @@ def health_state_to_grpc_status(service: str, state: int) -> int | None:
 class ServeEngineHealthServicer(health_pb2_grpc.HealthServicer):
     """Publish serve_engine HealthState over grpc.health.v1.Health Check/Watch."""
 
-    def __init__(self, initial_state: int = _STATE_STARTING) -> None:
+    def __init__(
+        self,
+        initial_state: int = _STATE_STARTING,
+        on_state_change: object | None = None,
+    ) -> None:
         self._state: int = int(initial_state)
         self._statuses: dict[str, int] = {
             name: health_state_to_grpc_status(name, self._state) or _H_NOT_SERVING
@@ -54,6 +58,7 @@ class ServeEngineHealthServicer(health_pb2_grpc.HealthServicer):
         }
         self._changed = asyncio.Condition()
         self._shutting_down = False
+        self._on_state_change = on_state_change
 
     @property
     def state(self) -> int:
@@ -64,6 +69,7 @@ class ServeEngineHealthServicer(health_pb2_grpc.HealthServicer):
 
         DEAD is sticky (NF-149): once DEAD, transitions back to non-DEAD are ignored.
         """
+        notify_state: int | None = None
         async with self._changed:
             if self._state == _STATE_DEAD and state != _STATE_DEAD:
                 return
@@ -77,10 +83,14 @@ class ServeEngineHealthServicer(health_pb2_grpc.HealthServicer):
             self._state = int(state)
             self._statuses = new_statuses
             if changed:
+                notify_state = self._state
                 self._changed.notify_all()
+        if notify_state is not None and callable(self._on_state_change):
+            self._on_state_change(notify_state)
 
     async def enter_graceful_shutdown(self) -> None:
         """Mark readiness/default/inference NOT_SERVING while keeping liveness alive unless DEAD."""
+        notify_state: int | None = None
         async with self._changed:
             if self._shutting_down:
                 return
@@ -91,7 +101,10 @@ class ServeEngineHealthServicer(health_pb2_grpc.HealthServicer):
                 name: health_state_to_grpc_status(name, self._state) or _H_NOT_SERVING
                 for name in HEALTH_SERVICE_NAMES
             }
+            notify_state = self._state
             self._changed.notify_all()
+        if notify_state is not None and callable(self._on_state_change):
+            self._on_state_change(notify_state)
 
     async def Check(
         self,

@@ -140,7 +140,6 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert caps.metrics.perf is True
     assert caps.metrics.time_breakdown is True
     assert caps.metrics.iteration_stats is True
-    assert caps.proc.thinking_budget is True
     assert "custom_bias" in caps.proc.registered_names
     assert len(caps.guided.kinds) == 6
     assert caps.lora.supported is True
@@ -387,9 +386,6 @@ def test_request_mapper_all_19_fields() -> None:
             ),
             return_expanded_prompt=True,
         ),
-        thinking_budget=pb.request_pb2.ThinkingBudget(
-            budget=128, start_tokens=[100], end_tokens=[101]
-        ),
         logits_processors=["custom_bias"],
         guided=pb.request_pb2.GuidedDecoding(
             choice=pb.request_pb2.ChoiceList(choices=["yes", "no"])
@@ -442,17 +438,15 @@ def test_request_mapper_all_19_fields() -> None:
     assert mapped.conversation_params.conversation_id == "conv-1"
     assert mapped.cache_salt == "salt-1"
     assert mapped.kv_cache_retention_config.decode_retention_priority == 50
-    assert mapped.kv_hints["message_id"] == "m1"
+    if isinstance(mapped.kv_hints, dict):
+        assert mapped.kv_hints["message_id"] == "m1"
+    else:
+        assert mapped.kv_hints.message_id == "m1"
     assert mapped.trace_headers == {"traceparent": "00-abc-def-01", "tracestate": "nv=1"}
     assert mapped.lora_request.lora_path == "/models/lora5"
     assert mapped.multimodal_input is not None
     assert mapped.multimodal_input.media_items[0]["source"] == b"fake-jpeg-bytes"
     assert mapped.multimodal_input.io_options == {"image.max_size": 1024}
-    assert mapped.thinking_budget_spec == {
-        "budget": 128,
-        "start_tokens": [100],
-        "end_tokens": [101],
-    }
     assert mapped.registered_logits_processors == ["custom_bias"]
     assert mapped.sampling_params.logit_bias_sparse == {7: 2.5, 8: -3.0}
     assert mapped.sampling_params.logprobs_mode == "processed"

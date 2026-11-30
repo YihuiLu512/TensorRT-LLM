@@ -1093,6 +1093,8 @@ class OpenAIServer(_VideoRoutesMixin):
              if reasoning_parser is None else reasoning_parser),
             "tokenizer":
             self.tokenizer if tokenizer is None else tokenizer,
+            "chat_template_kwargs":
+            getattr(request, "chat_template_kwargs", None),
         }
         handoff_attributes = getattr(
             getattr(request, "disaggregated_params", None),

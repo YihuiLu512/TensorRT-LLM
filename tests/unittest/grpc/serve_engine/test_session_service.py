@@ -977,7 +977,7 @@ def test_session_disconnect_cancels_inflight_and_releases_blobs() -> None:
     run_async(_run())
 
 
-def test_guided_all_6_kinds_thinking_budget_logits_proc_and_lora_ondemand_over_stream() -> None:
+def test_guided_all_6_kinds_logits_proc_and_lora_ondemand_over_stream() -> None:
     async def _run() -> None:
         llm = FakeLLM()
         captured: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -1025,9 +1025,6 @@ def test_guided_all_6_kinds_thinking_budget_logits_proc_and_lora_ondemand_over_s
                         make_basic_request(
                             handle=idx,
                             guided=g,
-                            thinking_budget=pb.request_pb2.ThinkingBudget(
-                                budget=32, start_tokens=[10], end_tokens=[11]
-                            ),
                             logits_processors=["custom_bias"],
                             lora=(
                                 pb.request_pb2.LoraRef(
@@ -1193,9 +1190,17 @@ def test_preprocessed_multimodal_blob_and_shm_over_stream() -> None:
 
                 assert len(captured_inputs) == 1
                 mm_data = captured_inputs[0]["multi_modal_data"]
-                assert mm_data["model_inputs"]["image.pixel_values"]["raw_bytes"] == pixel_bytes
+                pv = mm_data["model_inputs"]["image.pixel_values"]
+                if isinstance(pv, dict):
+                    assert pv["raw_bytes"] == pixel_bytes
+                else:
+                    assert wire_codec.tensor_to_raw_bytes(pv)[2] == pixel_bytes
                 assert mm_data["model_inputs"]["image.grid_thw"] == [1, 2, 2]
-                assert mm_data["embeddings"][0]["raw_bytes"] == emb_bytes
+                emb0 = mm_data["embeddings"][0]
+                if isinstance(emb0, dict):
+                    assert emb0["raw_bytes"] == emb_bytes
+                else:
+                    assert wire_codec.tensor_to_raw_bytes(emb0)[2] == emb_bytes
                 assert mm_data["item_metadata"]["item_refs"] == [("image", 0)]
 
                 await call.done_writing()

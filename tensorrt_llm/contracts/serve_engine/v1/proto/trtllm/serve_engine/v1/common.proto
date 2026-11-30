@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// trtllm.serve_engine.v1 —— 前端（trtllm-serve HTTP 前端进程）↔ 宿主（C++ engine host）协议。
+// trtllm.serve_engine.v1 —— 前端（trtllm-serve HTTP 前端进程 / Dynamo）↔ 引擎协议①（唯一对外契约）。
 // 本文件：全协议共用的枚举与小类型。
 //
 // 逻辑数据模型：_research/10_data-model.md（注释中的 [REQ-xx] / [ROW-xx] / [PI-xx] / [FI-xx] /
@@ -9,7 +9,7 @@
 // 规范正文与逻辑编号 → 字段索引：_research/20_proto-spec.md。
 //
 // 全包通用约定（MAP-01 / MAP-04 / P7）：
-//   1. 枚举数值 = 逻辑数值；C ABI（engine_abi/v1）使用完全相同的数值，宿主转发不查表（MAP-04）。
+//   1. 枚举数值 = 逻辑数值，所有引擎实现保持一致、转发不查表（MAP-04）。
 //   2. 枚举值一律带枚举名前缀（C++ 生成代码中包内顶层枚举值同处一个作用域）。
 //   3. proto3 `optional` = 逻辑 opt<T>（「未设」与「设成默认值」可区分）；无 `optional` 的标量
 //      未设即取 proto3 零值，零值的含义在各字段注释中写明。
@@ -123,8 +123,8 @@ enum CancelReason {
   // （宿主 / 引擎填写）ReleaseHandoffs 对仍在运行的 ctx 请求留下墓碑后，该请求以 CANCELLED
   // 结束且不建 handoff（CTL-08 PENDING_CANCELLED）。前端不得在 CancelBatch 中使用。
   CANCEL_REASON_HANDOFF_RELEASED = 6;
-  // 16～31 预留给 C ABI 内部宿主自发取消原因（SESSION_CLOSED=16、SLOW_CONSUMER=17、HOST_WATCHDOG=18），
-  // gRPC 线层永不发送，保持两层枚举值号段互不冲突（MAP-04）。
+  // 16～31 预留给引擎服务端内部自发取消原因（如 SESSION_CLOSED=16、SLOW_CONSUMER=17、WATCHDOG=18），
+  // gRPC 线层永不发送，保持枚举值号段互不冲突（MAP-04）。
   reserved 16 to 31;
 }
 
@@ -137,7 +137,7 @@ enum Modality {
 }
 
 // [REQ-55] / [CAP-11] LoRA 检查点格式；UNSPECIFIED(0) 默认语义 = HF（与原生 lora_ckpt_source 缺省
-// "hf" 相同，tensorrt_llm/executor/request.py:57@8a00274990）。数值与 C ABI 统一（MAP-04）。
+// "hf" 相同，tensorrt_llm/executor/request.py:57@8a00274990）。
 enum LoraFormat {
   LORA_FORMAT_UNSPECIFIED = 0;
   LORA_FORMAT_HF = 1;
@@ -292,7 +292,7 @@ message LoraAdapterInfo {
 // 大对象（§5）
 // ============================================================================
 
-// [§5.2] 张量元素类型。数值与 C ABI 的 dtype 常量相同（MAP-04）。
+// [§5.2] 张量元素类型。
 enum DType {
   DTYPE_UNSPECIFIED = 0;
   DTYPE_F32 = 1;

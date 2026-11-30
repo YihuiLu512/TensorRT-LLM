@@ -260,7 +260,6 @@ def make_full_capabilities(
             request_stats=True,
         ),
         proc=pb.capabilities_pb2.ProcessorCapabilities(
-            thinking_budget=True,
             registered_names=["my_batch_proc", "watermark_proc"],
         ),
         guided=pb.capabilities_pb2.GuidedDecodingCapabilities(

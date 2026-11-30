@@ -80,7 +80,6 @@ class MappedSamplingParams:
     return_perf_metrics: bool = False
     additional_model_outputs: list[str] | None = None
     guided_decoding: Any = None
-    thinking_token_budget: int | None = None
     logits_processor: Any = None
     apply_batched_logits_processor: bool = False
     registered_logits_processors: list[str] = dataclasses.field(default_factory=list)
@@ -213,7 +212,6 @@ class MappedRequest:
     kv_hints: Any | None = None
     trace_headers: dict[str, str] | None = None
     multimodal_input: MappedMultimodalInput | None = None
-    thinking_budget_spec: dict[str, Any] | None = None
     registered_logits_processors: list[str] = dataclasses.field(default_factory=list)
     want_logprobs: int | None = None
     want_logprob_rank: bool = True
@@ -330,25 +328,6 @@ def _try_make_lora_request(
             lora_path=path,
             lora_ckpt_source=fmt,
         )
-
-
-def _try_make_thinking_processor(tb_pb: Any) -> tuple[Any | None, dict[str, Any]]:
-    spec = {
-        "budget": int(tb_pb.budget),
-        "start_tokens": [int(t) for t in tb_pb.start_tokens],
-        "end_tokens": [int(t) for t in tb_pb.end_tokens],
-    }
-    try:
-        from tensorrt_llm.llmapi.thinking_budget import ThinkingBudgetLogitsProcessor
-
-        proc = ThinkingBudgetLogitsProcessor(
-            thinking_token_budget=spec["budget"],
-            reasoning_start_token_ids=spec["start_tokens"],
-            reasoning_end_token_ids=spec["end_tokens"],
-        )
-        return proc, spec
-    except Exception:
-        return None, spec
 
 
 def _build_embedding_bias(entries: Any, vocab_size: int) -> tuple[Any, dict[int, float]]:
@@ -1014,15 +993,8 @@ class RequestMapper:
         if req.HasField("guided"):
             sp_kwargs["guided_decoding"] = _try_make_guided_params(req.guided)
 
-        # ThinkingBudget & named logits_processors (REQ-52, REQ-53).
+        # Named logits_processors (REQ-53).
         processors: list[Any] = []
-        tb_spec: dict[str, Any] | None = None
-        if req.HasField("thinking_budget"):
-            tb_proc, tb_spec = _try_make_thinking_processor(req.thinking_budget)
-            sp_kwargs["thinking_token_budget"] = tb_spec["budget"]
-            if tb_proc is not None:
-                processors.append(tb_proc)
-
         reg_names = list(req.logits_processors)
         if reg_names:
             sp_kwargs["apply_batched_logits_processor"] = True
@@ -1137,7 +1109,6 @@ class RequestMapper:
             kv_hints=kv_hints,
             trace_headers=trace_headers,
             multimodal_input=mm_input,
-            thinking_budget_spec=tb_spec,
             registered_logits_processors=reg_names,
             want_logprobs=want_logprobs,
             want_logprob_rank=want_logprob_rank,

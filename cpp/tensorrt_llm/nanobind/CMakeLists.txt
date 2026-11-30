@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION &
+# AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
+
 set(TRTLLM_NB_MODULE bindings)
 set(TRTLLM_NB_MODULE
     ${TRTLLM_NB_MODULE}
@@ -92,4 +95,74 @@ endif()
 # Build transfer_agent_binding when building bindings (if NIXL is enabled)
 if(TARGET ${TRANSFER_AGENT_BINDING_TARGET})
   add_dependencies(${TRTLLM_NB_MODULE} ${TRANSFER_AGENT_BINDING_TARGET})
+endif()
+
+if(BUILD_SERVE_ENGINE_NATIVE)
+  find_package(Protobuf CONFIG REQUIRED)
+  find_package(gRPC CONFIG REQUIRED)
+  get_filename_component(_TRTLLM_ROOT "${PROJECT_SOURCE_DIR}/.." ABSOLUTE)
+  set(_SE_NATIVE_DIR "${_TRTLLM_ROOT}/tensorrt_llm/executor/native")
+  set(_SE_PROTO_ROOT
+      "${_TRTLLM_ROOT}/tensorrt_llm/contracts/serve_engine/v1/proto")
+  set(_SE_PROTO_GEN "${CMAKE_CURRENT_BINARY_DIR}/serve_engine_native_proto")
+  file(MAKE_DIRECTORY "${_SE_PROTO_GEN}")
+  find_program(
+    _SE_PROTOC protoc
+    HINTS ${CMAKE_PREFIX_PATH}
+    PATH_SUFFIXES bin REQUIRED)
+  set(_SE_PROTOS
+      "trtllm/serve_engine/v1/common.proto"
+      "trtllm/serve_engine/v1/capabilities.proto"
+      "trtllm/serve_engine/v1/disagg.proto"
+      "trtllm/serve_engine/v1/stats.proto"
+      "trtllm/serve_engine/v1/request.proto"
+      "trtllm/serve_engine/v1/output.proto"
+      "trtllm/serve_engine/v1/session.proto"
+      "trtllm/serve_engine/v1/control.proto")
+  set(_SE_PROTO_SRCS "")
+  foreach(_rel IN LISTS _SE_PROTOS)
+    string(REGEX REPLACE "\\.proto$" ".pb.cc" _cc "${_rel}")
+    string(REGEX REPLACE "\\.proto$" ".pb.h" _hh "${_rel}")
+    add_custom_command(
+      OUTPUT "${_SE_PROTO_GEN}/${_cc}" "${_SE_PROTO_GEN}/${_hh}"
+      COMMAND "${_SE_PROTOC}" -I "${_SE_PROTO_ROOT}"
+              --cpp_out="${_SE_PROTO_GEN}" "${_SE_PROTO_ROOT}/${_rel}"
+      DEPENDS "${_SE_PROTO_ROOT}/${_rel}"
+      VERBATIM)
+    list(APPEND _SE_PROTO_SRCS "${_SE_PROTO_GEN}/${_cc}")
+  endforeach()
+  set(_SE_HEALTH_DIR "${HEALTH_PROTO_DIR}")
+  if(NOT _SE_HEALTH_DIR)
+    foreach(_prefix IN LISTS CMAKE_PREFIX_PATH)
+      if(EXISTS "${_prefix}/share/d1-protos/grpc/health/v1/health.proto")
+        set(_SE_HEALTH_DIR "${_prefix}/share/d1-protos")
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(NOT _SE_HEALTH_DIR OR NOT EXISTS
+                           "${_SE_HEALTH_DIR}/grpc/health/v1/health.proto")
+    message(
+      FATAL_ERROR
+        "HEALTH_PROTO_DIR not set and grpc/health/v1/health.proto not found in CMAKE_PREFIX_PATH"
+    )
+  endif()
+  add_custom_command(
+    OUTPUT "${_SE_PROTO_GEN}/grpc/health/v1/health.pb.cc"
+           "${_SE_PROTO_GEN}/grpc/health/v1/health.pb.h"
+    COMMAND "${_SE_PROTOC}" -I "${_SE_HEALTH_DIR}" --cpp_out="${_SE_PROTO_GEN}"
+            "${_SE_HEALTH_DIR}/grpc/health/v1/health.proto"
+    DEPENDS "${_SE_HEALTH_DIR}/grpc/health/v1/health.proto"
+    VERBATIM)
+  list(APPEND _SE_PROTO_SRCS "${_SE_PROTO_GEN}/grpc/health/v1/health.pb.cc")
+  target_sources(
+    ${TRTLLM_NB_MODULE} PRIVATE "${_SE_NATIVE_DIR}/serveEngineService.cpp"
+                                ${_SE_PROTO_SRCS})
+  target_include_directories(${TRTLLM_NB_MODULE} PRIVATE "${_SE_NATIVE_DIR}"
+                                                         "${_SE_PROTO_GEN}")
+  target_compile_definitions(${TRTLLM_NB_MODULE}
+                             PRIVATE TRTLLM_BUILD_SERVE_ENGINE_NATIVE=1)
+  target_link_libraries(
+    ${TRTLLM_NB_MODULE} PRIVATE gRPC::grpc++_unsecure gRPC::grpc++
+                                protobuf::libprotobuf)
 endif()

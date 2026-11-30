@@ -31,6 +31,7 @@ from .blob_store import (
 from .capabilities import CapabilitiesBuilder
 from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import ServeEngineHealthServicer
+from .native_server import NativeServeEngineTransport, is_native_available
 from .session_servicer import SessionServiceServicer
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,8 @@ class ServeEngineServer:
         server_role: Any | None = None,
         subagent_affinity_auth_key: str | None = None,
         allowed_kv_offload_dir: str | None = None,
+        server_impl: str | None = None,
+        grpc_core_affinity: str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -120,6 +123,26 @@ class ServeEngineServer:
         self._server_role = server_role
         self._subagent_affinity_auth_key = subagent_affinity_auth_key
         self._allowed_kv_offload_dir = allowed_kv_offload_dir
+        self._native_transport: NativeServeEngineTransport | None = None
+
+        impl = (
+            (
+                server_impl
+                if server_impl is not None
+                else os.getenv("TLLM_SERVE_ENGINE_SERVER_IMPL", "auto")
+            )
+            .strip()
+            .lower()
+        )
+        if impl not in ("auto", "cpp", "python"):
+            raise ValueError(f"Invalid server_impl={impl!r}; expected 'auto', 'cpp', or 'python'")
+        use_native = (impl == "cpp") or (impl == "auto" and is_native_available())
+        if impl == "cpp" and not is_native_available():
+            raise RuntimeError(
+                "TLLM_SERVE_ENGINE_SERVER_IMPL=cpp requested but native nanobind gRPC module "
+                "is not available (build tensorrt_llm/executor/native or set TLLM_SERVE_ENGINE_NATIVE_SO)"
+            )
+        self._server_impl = "cpp" if use_native else "python"
 
         self._instance_id = (
             instance_id
@@ -169,7 +192,10 @@ class ServeEngineServer:
         ).build()
 
         # Servicers
-        self._health = ServeEngineHealthServicer(initial_state=pb.control_pb2.HEALTH_STATE_STARTING)
+        self._health = ServeEngineHealthServicer(
+            initial_state=pb.control_pb2.HEALTH_STATE_STARTING,
+            on_state_change=self._sync_native_health_state,
+        )
         self._session = SessionServiceServicer(
             llm,
             capabilities=self._capabilities,
@@ -186,19 +212,13 @@ class ServeEngineServer:
             session_servicer=self._session,
             health_servicer=self._health,
             lora_registry=self._lora_registry,
-            host_build=host_build or "trtllm-serve-engine-py",
+            host_build=host_build
+            or ("trtllm-serve-engine-cpp" if use_native else "trtllm-serve-engine-py"),
             started_at_unix_ms=self._started_at_unix_ms,
             startup_metrics_ms=startup_metrics_ms,
             diag_info=diag_info,
         )
         self._blob_servicer = BlobServiceServicer(self._blob_store)
-
-        options = list(server_options if server_options is not None else _SERVER_OPTIONS)
-        self._server = grpc.aio.server(options=options)
-        pb.session_pb2_grpc.add_SessionServiceServicer_to_server(self._session, self._server)
-        pb.control_pb2_grpc.add_ControlServiceServicer_to_server(self._control, self._server)
-        pb.control_pb2_grpc.add_BlobServiceServicer_to_server(self._blob_servicer, self._server)
-        health_pb2_grpc.add_HealthServicer_to_server(self._health, self._server)
 
         bind_addr = _format_host_port(self.host, self.port)
         if not _is_loopback(self.host):
@@ -207,14 +227,36 @@ class ServeEngineServer:
                 "restrict network access or front with an authenticating TLS proxy.",
                 bind_addr,
             )
-        bound_port = self._server.add_insecure_port(bind_addr)
-        if bound_port == 0:
-            raise RuntimeError(
-                f"Failed to bind ServeEngineServer on {bind_addr} "
-                "(port may already be in use or address is invalid)"
+
+        if use_native:
+            self._server: Any = None
+            self._native_transport = NativeServeEngineTransport(
+                bind_address=bind_addr,
+                session_servicer=self._session,
+                control_servicer=self._control,
+                blob_servicer=self._blob_servicer,
+                max_message_bytes=_MAX_MESSAGE_BYTES,
+                core_affinity=grpc_core_affinity,
             )
-        if self.port == 0:
-            self.port = bound_port
+            self._sync_native_health_state(self._health.state)
+            if self.port == 0:
+                self.port = self._native_transport.port
+        else:
+            options = list(server_options if server_options is not None else _SERVER_OPTIONS)
+            self._server = grpc.aio.server(options=options)
+            pb.session_pb2_grpc.add_SessionServiceServicer_to_server(self._session, self._server)
+            pb.control_pb2_grpc.add_ControlServiceServicer_to_server(self._control, self._server)
+            pb.control_pb2_grpc.add_BlobServiceServicer_to_server(self._blob_servicer, self._server)
+            health_pb2_grpc.add_HealthServicer_to_server(self._health, self._server)
+
+            bound_port = self._server.add_insecure_port(bind_addr)
+            if bound_port == 0:
+                raise RuntimeError(
+                    f"Failed to bind ServeEngineServer on {bind_addr} "
+                    "(port may already be in use or address is invalid)"
+                )
+            if self.port == 0:
+                self.port = bound_port
 
     @property
     def address(self) -> str:
@@ -240,11 +282,33 @@ class ServeEngineServer:
     def health_servicer(self) -> ServeEngineHealthServicer:
         return self._health
 
+    @property
+    def server_impl(self) -> str:
+        return self._server_impl
+
+    @property
+    def native_transport(self) -> NativeServeEngineTransport | None:
+        return self._native_transport
+
+    def _sync_native_health_state(self, state: int) -> None:
+        if self._native_transport is None:
+            return
+        msg = "engine dead" if state == pb.control_pb2.HEALTH_STATE_DEAD else ""
+        tb = str(self._capabilities.disagg.transfer_backend or "")
+        ah = int(self._session.disagg_counters.active_handoffs)
+        self._native_transport.set_health_state(
+            state, message=msg, transfer_backend=tb, active_handoffs=ah
+        )
+
     def add_service(self, register: Callable[[grpc.aio.Server], None]) -> None:
         """Register an additional gRPC servicer on this server before ``start()``."""
+        if self._server is None:
+            raise RuntimeError("add_service() is only supported with server_impl='python'")
         register(self._server)
 
     def _on_engine_dead_cb(self, _reason: str) -> None:
+        if self._native_transport is not None:
+            self._sync_native_health_state(pb.control_pb2.HEALTH_STATE_DEAD)
         try:
             loop = asyncio.get_running_loop()
             loop.create_task(self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD))
@@ -257,14 +321,21 @@ class ServeEngineServer:
 
     async def start(self) -> None:
         """Start serving Protocol-1 RPCs and transition HealthState to SERVING."""
-        await self._server.start()
+        if self._native_transport is not None:
+            await self._native_transport.start()
+        else:
+            await self._server.start()
         if self._control._engine_is_healthy():
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
         else:
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
         if self._health_check_interval_s > 0:
             self._health_task = asyncio.create_task(self._monitor_health())
-        logger.info("ServeEngineServer (trtllm.serve_engine.v1) started on %s", self.address)
+        logger.info(
+            "ServeEngineServer (trtllm.serve_engine.v1, impl=%s) started on %s",
+            self._server_impl,
+            self.address,
+        )
 
     async def _monitor_health(self) -> None:
         while not self._stopping:
@@ -310,7 +381,10 @@ class ServeEngineServer:
                 self._health_task.cancel()
                 await asyncio.gather(self._health_task, return_exceptions=True)
                 self._health_task = None
-            await self._server.stop(grace=grace)
+            if self._native_transport is not None:
+                await self._native_transport.stop(grace=grace)
+            else:
+                await self._server.stop(grace=grace)
         finally:
             if getattr(self._session, "_leg_durations_writer", None) is not None:
                 try:
@@ -321,7 +395,10 @@ class ServeEngineServer:
         logger.info("ServeEngineServer stopped")
 
     async def wait_for_termination(self) -> None:
-        await self._server.wait_for_termination()
+        if self._native_transport is not None:
+            await self._native_transport.wait_for_termination()
+        else:
+            await self._server.wait_for_termination()
 
 
 def launch_serve_engine_server(

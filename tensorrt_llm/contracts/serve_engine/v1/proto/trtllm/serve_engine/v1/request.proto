@@ -49,8 +49,10 @@ message Request {
   StopParams stop = 40;
   // [REQ-47～REQ-51、REQ-56] 输出选项；未设 = 全不要。
   OutputOptions output = 47;
-  // [REQ-52] thinking budget；未设 = 不限。能力 CAP-09 thinking_budget。
-  ThinkingBudget thinking_budget = 52;
+  // 号段 52 原为 REQ-52 thinking_budget；11-30 决议移至客户端公共层实现（CancelBatch + 拼结束标签续跑），
+  // 不进协议① 主契约，号段保留不复用。
+  reserved 52;
+  reserved "thinking_budget";
   // [REQ-53] 启用引擎初始化时注册的批量 logits 处理器（按名字）；名字必须在 CAP-09 registered_names。
   // 默认空。
   repeated string logits_processors = 53;
@@ -339,18 +341,8 @@ message OutputOptions {
 }
 
 // ============================================================================
-// thinking / guided / LoRA（§3.6）
+// guided / LoRA（§3.6；thinking_budget 已于 11-30 移至客户端公共层，不进协议）
 // ============================================================================
-
-// [REQ-52] 推理块内 token 上限；引擎用内建处理器执行。
-message ThinkingBudget {
-  // 推理块内 token 上限。
-  uint32 budget = 1;
-  // 推理块开始标记（前端按 reasoning_parser 找到并 tokenize）。
-  repeated sfixed32 start_tokens = 2;
-  // 推理块结束标记。
-  repeated sfixed32 end_tokens = 3;
-}
 
 // [REQ-54] choice 列表（oneof 不能直接放 repeated）。
 message ChoiceList {

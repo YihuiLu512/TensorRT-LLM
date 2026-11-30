@@ -316,7 +316,7 @@ message FinalInfo {
 // 输出张量（§3.13，ROW-40～ROW-43）
 // ============================================================================
 
-// [ROW-40] 输出张量种类。数值与 C ABI trtllm_abi_output_tensor_kind 完全一致（MAP-04）。
+// [ROW-40] 输出张量种类。
 enum OutputTensorKind {
   OUTPUT_TENSOR_KIND_UNSPECIFIED = 0;
   // prompt 对齐（PromptInfo.tensors）。

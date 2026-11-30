@@ -17,7 +17,7 @@ from grpc_health.v1 import health_pb2
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
-from tensorrt_llm.serve.engine_client.blobs import BlobClient, TensorData
+from tensorrt_llm.serve.engine_client.blobs import BlobClient, TensorData, encode_tensor_raw
 from tensorrt_llm.serve.engine_client.control import (
     ControlClient,
     iteration_stats_proto_to_native,
@@ -220,7 +220,9 @@ def test_blob_client_inline_shm_and_remote_blob_fetch():
                 max_inline_bytes=1024,
             )
             assert ref_inline.WhichOneof("location") == "inline_bytes"
-            assert await blobs.read_tensor_ref(ref_inline) == t_small
+            assert encode_tensor_raw(await blobs.read_tensor_ref(ref_inline)) == encode_tensor_raw(
+                t_small
+            )
 
             # SHM
             ref_shm, _ = await blobs.make_tensor_ref(
@@ -230,7 +232,9 @@ def test_blob_client_inline_shm_and_remote_blob_fetch():
                 prefer_shm=True,
             )
             assert ref_shm.WhichOneof("location") == "shm"
-            assert await blobs.read_tensor_ref(ref_shm, unlink_shm=True) == t_small
+            assert encode_tensor_raw(
+                await blobs.read_tensor_ref(ref_shm, unlink_shm=True)
+            ) == encode_tensor_raw(t_small)
 
             # BLOB_FETCH (multi-chunk upload + range fetch + release)
             big_raw = struct.pack("<32f", *[float(i) for i in range(32)])
@@ -245,13 +249,17 @@ def test_blob_client_inline_shm_and_remote_blob_fetch():
             )
             assert ref_blob.WhichOneof("location") == "blob"
             got_full = await blobs.read_tensor_ref(ref_blob)
-            assert got_full == t_big
+            assert encode_tensor_raw(got_full) == encode_tensor_raw(t_big)
 
             # Incremental slice read (rows 2..4 -> 2*4*4 = 32 bytes at offset 32)
             got_slice = await blobs.read_tensor_ref(
                 ref_blob, byte_offset=32, byte_length=32, shape_override=[2, 4]
             )
-            assert got_slice == TensorData(pb.common_pb2.DTYPE_F32, (2, 4), big_raw[32:64])
+            assert encode_tensor_raw(got_slice) == (
+                pb.common_pb2.DTYPE_F32,
+                [2, 4],
+                big_raw[32:64],
+            )
 
             released = await blobs.release_blobs(blob_ids=[ref_blob.blob.blob_id])
             assert released == 1
@@ -388,7 +396,11 @@ def test_frame_decoder_beam_fragments_and_streaming_tensors():
             assert ra[0].prompt_logprobs is None  # still incomplete
             assert ra[0].time_breakdown is None  # still incomplete
             assert len(ra[0].tensors) == 1
-            assert ra[0].tensors[0][4] == TensorData(pb.common_pb2.DTYPE_F32, (1, 3), gen_raw[:12])
+            assert encode_tensor_raw(ra[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[:12],
+            )
 
             # Second row completes both PromptLogprobs and TimeBreakdown, and omits ref on streaming tensor
             fb = wire_codec.encode_frame(
@@ -420,8 +432,10 @@ def test_frame_decoder_beam_fragments_and_streaming_tensors():
             assert rb[0].time_breakdown is not None
             assert [s.iter for s in rb[0].time_breakdown.steps] == [1, 2]
             assert rb[0].time_breakdown.ctx_gpu_forward_ms == pytest.approx(1.5)
-            assert rb[0].tensors[0][4] == TensorData(
-                pb.common_pb2.DTYPE_F32, (1, 3), gen_raw[12:24]
+            assert encode_tensor_raw(rb[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[12:24],
             )
 
             # 3) PromptLogprobs via Blob payload_ref

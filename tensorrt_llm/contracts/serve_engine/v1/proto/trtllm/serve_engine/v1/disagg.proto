@@ -3,9 +3,9 @@
 //
 // trtllm.serve_engine.v1 —— disagg 交接对象（数据模型 §6）。
 //
-// 流动路径：ctx 引擎 →(C ABI)→ ctx 宿主（补 HO-02 / HO-15 / HO-21、内联化张量、编码、签名）
-//   →(CONTEXT_DONE 行附件 SignedHandoff)→ ctx 前端 →(编排者 HTTP 一跳，signed_handoff_b64)→
-//   gen 前端 →(GENERATION_ONLY 请求的 disagg.handoff)→ gen 宿主（先验 MAC、再解析、比对摘要）。
+// 流动路径：ctx 引擎协议① 服务端（按能力补 HO-02 / HO-15 / HO-21、内联化张量、编码、可选签名）
+//   →(CONTEXT_DONE 行附件 SignedHandoff)→ ctx 前端 →(编排者 HTTP 一跳)→
+//   gen 前端 →(GENERATION_ONLY 请求的 disagg.handoff)→ gen 引擎协议① 服务端（按能力验签、解析）。
 // KV 本体永不经过本协议（§5.5）。
 //
 // 编号规划：KvHandoff 字段号 = HO 编号（1～22，19 已移出并 reserved）；30～39 预留给 disagg n>1

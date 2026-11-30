@@ -321,7 +321,10 @@ def test_facade_beam_overwrite_perf_metrics_and_agenerate_blob_upload():
             assert res.outputs[
                 0
             ].request_perf_metrics.kv_cache_metrics.kv_cache_hit_rate == pytest.approx(1.0)
-            assert res.metrics_dict["ttft"] == pytest.approx(0.002)
+            from tensorrt_llm.metrics.enums import MetricNames
+
+            ttft_val = res.metrics_dict.get(MetricNames.TTFT, res.metrics_dict.get("ttft"))
+            assert ttft_val == pytest.approx(0.002)
 
             # Test agenerate with large multimodal tensor exceeding max_inline_bytes (triggers UploadBlob!)
             srv.custom_request_handler = None

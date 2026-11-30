@@ -53,6 +53,9 @@
 #include "tensorrt_llm/nanobind/thop/bindings.h"
 #include "tensorrt_llm/nanobind/userbuffers/bindings.h"
 #include "tensorrt_llm/nanobind/visual_gen/coordinatorWatchdog.h"
+#ifdef TRTLLM_BUILD_SERVE_ENGINE_NATIVE
+#include "serveEngineService.h"
+#endif
 #include "tensorrt_llm/runtime/common.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemory.h"
@@ -533,6 +536,11 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
+#ifdef TRTLLM_BUILD_SERVE_ENGINE_NATIVE
+    auto mServeEngine
+        = mInternal.def_submodule("serve_engine_service", "Native C++ gRPC Callback server for trtllm.serve_engine.v1");
+    tensorrt_llm::nanobind::serve_engine_service::initBindings(mServeEngine);
+#endif
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

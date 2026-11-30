@@ -17,7 +17,7 @@ from conftest import MockTokenizer, make_full_capabilities
 
 from tensorrt_llm.contracts.serve_engine.v1 import bindings as pb
 from tensorrt_llm.contracts.serve_engine.v1 import wire_codec
-from tensorrt_llm.serve.engine_client.blobs import TensorData
+from tensorrt_llm.serve.engine_client.blobs import TensorData, encode_tensor_raw
 from tensorrt_llm.serve.engine_client.capabilities import (
     CapabilityCache,
     check_param_domain,
@@ -278,9 +278,15 @@ def test_handoff_roundtrip_context_first_all_fields():
     assert native.first_gen_log_probs[0][10].logprob == pytest.approx(-0.25)
     assert native.first_gen_log_probs[0][10].rank == 1
     assert len(native.first_gen_logits) == 1
-    assert native.mrope_position_ids == TensorData(pb.common_pb2.DTYPE_I64, (2, 3), raw_mrope_ids)
-    assert native.mrope_position_deltas == TensorData(
-        pb.common_pb2.DTYPE_I64, (1, 2), raw_mrope_deltas
+    assert encode_tensor_raw(native.mrope_position_ids) == (
+        pb.common_pb2.DTYPE_I64,
+        [2, 3],
+        raw_mrope_ids,
+    )
+    assert encode_tensor_raw(native.mrope_position_deltas) == (
+        pb.common_pb2.DTYPE_I64,
+        [1, 2],
+        raw_mrope_deltas,
     )
     assert native.expanded_prompt_tokens == [1, 10, 11, 12, 13]
     assert native.engine_state == b"custom-engine-blob"
@@ -556,9 +562,10 @@ def test_request_mapper_all_19_fields_and_q12_ignore_eos():
     assert r.output.metrics.time_breakdown is True
     assert r.output.metrics.decoding_stats is True
     assert r.output.return_expanded_prompt is True
-    assert r.thinking_budget.budget == 128
-    assert list(r.thinking_budget.start_tokens) == [18]
-    assert list(r.thinking_budget.end_tokens) == [19]
+    assert mapped.thinking_budget_spec is not None
+    assert mapped.thinking_budget_spec.budget == 128
+    assert mapped.thinking_budget_spec.start_tokens == (18,)
+    assert mapped.thinking_budget_spec.end_tokens == (19,)
     assert list(r.logits_processors) == ["my_batch_proc"]
     assert r.guided.WhichOneof("kind") == "json_schema"
     assert r.lora.adapter_id == 42 and r.lora.path == "/models/lora_a"

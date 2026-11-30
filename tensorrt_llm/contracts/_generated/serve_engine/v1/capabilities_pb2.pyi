@@ -371,12 +371,10 @@ class MetricsCapabilities(_message.Message):
     def __init__(self, perf: bool = ..., time_breakdown: bool = ..., decoding_stats: bool = ..., forced_perf: bool = ..., iteration_stats: bool = ..., iteration_stats_max: _Optional[int] = ..., request_stats: bool = ...) -> None: ...
 
 class ProcessorCapabilities(_message.Message):
-    __slots__ = ("thinking_budget", "registered_names")
-    THINKING_BUDGET_FIELD_NUMBER: _ClassVar[int]
+    __slots__ = ("registered_names",)
     REGISTERED_NAMES_FIELD_NUMBER: _ClassVar[int]
-    thinking_budget: bool
     registered_names: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, thinking_budget: bool = ..., registered_names: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, registered_names: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class GuidedDecodingCapabilities(_message.Message):
     __slots__ = ("kinds", "backend")
