@@ -729,8 +729,11 @@ def test_facade_streaming_nonstreaming_stop_trim_best_of_and_disagg():
             assert res_gen.outputs[0].text == "Hello world"
 
             # 5) Stats & KV cache events via facade
+            srv.iter_stats.append(
+                pb.stats_pb2.IterationStats(iter=1, num_active_requests=2, num_queued_requests=1)
+            )
             stats = [s async for s in facade.get_stats_async()]
-            assert len(stats) >= 1
+            assert len(stats) == 1
             assert stats[0]["numActiveRequests"] == 2
             # Second poll with no new iteration stats must return [] (not synthetic GetLoad)
             # when the engine declares capabilities.metrics.iteration_stats=True.
