@@ -1651,12 +1651,16 @@ class SessionServiceServicer(pb.session_pb2_grpc.SessionServiceServicer):
                     self._next_iter(),
                 )
         finally:
+            removed = False
             if sess.inflight.get(handle) is req_state:
                 del sess.inflight[handle]
+                removed = True
             if req_state.disagg_request_id is not None:
                 self._active_disagg_ids.discard(req_state.disagg_request_id)
             for seg_key in [k for k in sess.streaming_segments if k[0] == handle]:
                 sess.streaming_segments.pop(seg_key, None)
+            if removed:
+                self.notify_counters_changed()
 
     def _validate_subagent_affinity_auth(
         self,

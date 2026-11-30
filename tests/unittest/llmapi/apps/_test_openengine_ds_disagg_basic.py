@@ -674,7 +674,14 @@ def engine_extras(endpoint: str) -> tuple[dict, dict]:
 
     if _is_serve_engine_protocol():
         from tensorrt_llm.contracts.serve_engine.v1 import bindings as se_pb
-        from tensorrt_llm.grpc.openengine_conventions import CONVENTIONS_VERSION
+        from tensorrt_llm.grpc.openengine_conventions import (
+            CONVENTIONS_VERSION,
+            CONVENTIONS_VERSION_KEY,
+            FP_BOS_TOKEN_ID,
+            FP_EOS_TOKEN_IDS,
+            FP_FILES_SHA256,
+            FP_VOCAB_SIZE,
+        )
 
         with grpc.insecure_channel(endpoint) as channel:
             control = se_pb.control_pb2_grpc.ControlServiceStub(channel)
@@ -682,17 +689,15 @@ def engine_extras(endpoint: str) -> tuple[dict, dict]:
         caps = info.capabilities
         tf = caps.tokenizer
         server_extra = {
+            CONVENTIONS_VERSION_KEY: CONVENTIONS_VERSION,
             "trtllm_conventions_version": CONVENTIONS_VERSION,
             "trtllm_supports_subagent_affinity": bool(caps.scheduling.subagent_affinity),
         }
         model_extra = {
-            "trtllm_tokenizer_fingerprint": {
-                "tokenizer_class": tf.tokenizer_class,
-                "vocab_size": int(tf.vocab_size),
-                "bos_token_id": int(tf.bos_token_id) if tf.HasField("bos_token_id") else None,
-                "eos_token_id": int(tf.eos_token_id) if tf.HasField("eos_token_id") else None,
-                "files_sha256": tf.files_sha256,
-            }
+            FP_VOCAB_SIZE: int(tf.vocab_size),
+            FP_EOS_TOKEN_IDS: [int(x) for x in tf.eos_token_ids],
+            FP_BOS_TOKEN_ID: int(tf.bos_token_id) if tf.HasField("bos_token_id") else None,
+            FP_FILES_SHA256: dict(tf.files_sha256),
         }
         return server_extra, model_extra
 
