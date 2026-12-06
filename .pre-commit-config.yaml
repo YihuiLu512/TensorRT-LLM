@@ -1493,18 +1493,19 @@ repos:
     rev: v6.0.0
     hooks:
     -   id: check-added-large-files
+        exclude: '^custom_engines/[^/]+/(csrc|crates|third_party)/'
     -   id: check-merge-conflict
     -   id: check-symlinks
     -   id: detect-private-key
     -   id: end-of-file-fixer
         # NVSkills CI writes skills/<name>/skill.oms.sig without a final newline;
         # editing it would need another signing run, which writes it the same way.
-        exclude: '^skills/[^/]+/skill\.oms\.sig$'
+        exclude: '(^skills/[^/]+/skill\.oms\.sig$|^custom_engines/[^/]+/(csrc|crates|third_party|reference|python)/)'
     -   id: check-yaml
         args: [--allow-multiple-documents, --unsafe]
         exclude: ".*/gitlab/.*.yml"
     -   id: trailing-whitespace
-        exclude: '(\.(patch|md)|scripts/attribution/data/cas/.*)$'
+        exclude: '(\.(patch|md)$|^scripts/attribution/data/cas/|^custom_engines/[^/]+/(csrc|crates|third_party|reference|python)/)'
     -   id: check-toml
     -   id: file-contents-sorter
         files: ^tests/integration/test_lists/waives\.txt$
@@ -1521,10 +1522,12 @@ repos:
     hooks:
     -   id: clang-format
         types_or: [c++, c, cuda]
+        exclude: '^custom_engines/[^/]+/(csrc|crates|third_party|tests/check_)'
 -   repo: https://github.com/cheshirekow/cmake-format-precommit
     rev: v0.6.10
     hooks:
     -   id: cmake-format
+        exclude: '^custom_engines/[^/]+/(CMakeLists\.txt|csrc|third_party)'
 -   repo: https://github.com/codespell-project/codespell
     rev: v2.4.1
     hooks:
@@ -1536,7 +1539,7 @@ repos:
         # Also skip the reports NVSkills CI generates and signs under skills/<name>/:
         # their generated text (e.g. truncated findings) trips codespell, and any
         # edit invalidates the signature.
-        exclude: '(scripts/attribution/data/cas/.*|^skills/[^/]+/(BENCHMARK|skill-card)\.md)$'
+        exclude: '(^scripts/attribution/data/cas/|^skills/[^/]+/(BENCHMARK|skill-card)\.md$|^custom_engines/[^/]+/(csrc|crates|third_party|reference|python)/|^custom_engines/[^/]+/tests/(?!adaptor/)|^custom_engines/[^/]+/(THIRD_PARTY_NOTICES\.txt|LICENSE|NOTICE|Cargo\.lock)$)'
 -   repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.4
     hooks:

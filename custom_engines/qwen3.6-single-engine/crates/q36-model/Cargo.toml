@@ -1,0 +1,14 @@
+[package]
+name = "q36-model"
+description = "Weights (safetensors load + kernel-ready preparation), memory plan, forward executor, MTP drafting"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+q36-cuda.workspace = true
+q36k.workspace = true
+q36-sched.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

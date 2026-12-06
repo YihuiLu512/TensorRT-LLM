@@ -1,0 +1,9 @@
+[package]
+name = "q36-sched"
+description = "GPU-free scheduler, paged-KV block manager, prefix cache, GDN checkpoints and host offload for the q36 engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

@@ -1,0 +1,12 @@
+build/
+logs/
+data/
+slurm/*.out
+.venv-server/
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
+third_party/cutlass/
+python/glm5_serve/_glm5*.so
+build_*/

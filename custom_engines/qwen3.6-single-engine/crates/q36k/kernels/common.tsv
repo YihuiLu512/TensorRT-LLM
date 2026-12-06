@@ -1,0 +1,14 @@
+# Kernels launched by crates/q36k, one per line: cubin, kernel name, parameter sizes in bytes ("-": none).
+# <internal>
+# Kernels of area common launched by crates/q36k: one line "<cubin> TAB <kernel key> TAB <parameter sizes>" per
+# kernel of the area's cubins. The union of kernels/*.tsv must equal the kernels of all
+# cubins (manifest.tsv), or the build fails. <parameter sizes>: the byte size of each kernel parameter as crates/q36k
+# launches it (comma-separated, "-" for none); it must equal the cubin's (manifest.tsv), or the build fails (checked
+# again when the cubins load: a CUDA error). build.rs generates crate::cubins::k::<cubin>::<KEY> (key upper-cased,
+# non-alphanumeric runs -> _).
+# Key = demangled name without "(anonymous namespace)::", return type and parameters (as in manifest.tsv).
+# </internal>
+engine	mtp_meta_kernel	8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8
+engine	fill_drafts_kernel	8,8,8,8,8,8
+engine	store_drafts_kernel	8,8,8,8,8,8
+die	die_probe_kernel	8,8,8,8,8,8

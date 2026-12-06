@@ -1,0 +1,9 @@
+# Translation units of area attn compiled into cubins by csrc/cubins/build.sh (one cubin each).
+# Format: <cubin name> <source, relative to csrc/> [extra nvcc flags...]
+#   cubin name: unique over all units/*.txt, [a-z][a-z0-9_]*; it names the kernel-id module crates/q36k k::<name>.
+#   extra flags are added to the library's device flags (bash words: quoting and ${VAR} expansion work).
+attn_prep attn/attn_prep.cu
+attn_fmha attn/attn_fmha.cu -I${CSRC}/third_party/flashinfer_fmha/include -Dflashinfer=q36k_fi_fmha -Dtensorrt_llm=q36k_fi_fmha_trtllm
+attn_kv4 attn/attn_kv4.cu
+attn_dl attn/attn_dl.cu
+attn_rk attn/attn_rk.cu

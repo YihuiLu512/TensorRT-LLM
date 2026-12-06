@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+/target/
+/target-*/
+*.tmp
+*.log
+!crates/q36-model/recipes/
+!crates/q36-model/recipes/**
+!crates/q36-model/recipes/**/*.safetensors

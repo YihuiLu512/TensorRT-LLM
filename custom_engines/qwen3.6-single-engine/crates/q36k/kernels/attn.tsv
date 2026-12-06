@@ -1,0 +1,46 @@
+# Kernels launched by crates/q36k, one per line: cubin, kernel name, parameter sizes in bytes ("-": none).
+# <internal>
+# Kernels of area attn launched by crates/q36k: one line "<cubin> TAB <kernel key> TAB <parameter sizes>" per
+# kernel of the area's cubins. The union of kernels/*.tsv must equal the kernels of all
+# cubins (manifest.tsv), or the build fails. <parameter sizes>: the byte size of each kernel parameter as crates/q36k
+# launches it (comma-separated, "-" for none); it must equal the cubin's (manifest.tsv), or the build fails (checked
+# again when the cubins load: a CUDA error). build.rs generates crate::cubins::k::<cubin>::<KEY> (key upper-cased,
+# non-alphanumeric runs -> _).
+# Key = demangled name without "(anonymous namespace)::", return type and parameters (as in manifest.tsv).
+# </internal>
+attn_prep	attn_prep_kernel<1, false, 3>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<4, false, 3>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<1, false, 2>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<4, false, 2>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<1, false, 1>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<4, false, 1>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<1, true, 0>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<4, true, 0>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<1, false, 0>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	attn_prep_kernel<4, false, 0>	8,8,8,8,8,4,8,8,8,8,8,4,8
+attn_prep	kv_sim_round_kernel<3>	8,8,8,8,8,4,8,8,4
+attn_prep	kv_sim_round_kernel<2>	8,8,8,8,8,4,8,8,4
+attn_prep	kv_sim_round_kernel<1>	8,8,8,8,8,4,8,8,4
+attn_prep	kv_sim_restore_kernel	8,8,8,8,8,8,8,4
+attn_prep	attn_gate_kernel	8,8,8
+attn_prep	attn_prep_k8v4_kernel<1>	8,8,8,8,8,4,8,8,8,8,4,8,8,8,4
+attn_prep	attn_prep_k8v4_kernel<4>	8,8,8,8,8,4,8,8,8,8,4,8,8,8,4
+attn_prep	attn_image_k8v4_kernel	8,8,8,8,8,8,8,8,4
+attn_fmha	cum_kv_lens_kernel	8,8,4
+attn_fmha	q36k_fi_fmha::ComputeLSEFromMDKernel	8,8,4,8,4,8,4
+attn_kv4	attn_kv4_merge_kernel<8>	8,8,8,8,4
+attn_kv4	attn_kv4_merge_kernel<4>	8,8,8,8,4
+attn_kv4	attn_kv4_merge_kernel<2>	8,8,8,8,4
+attn_kv4	attn_kv4_merge_kernel<1>	8,8,8,8,4
+attn_kv4	attn_kv4_decode_kernel	8,8,8,8,8,8,8,8,8,8,8,4
+attn_dl	attn_dl_kernel<false, false, false>	128,128,128,128
+attn_dl	attn_dl_kernel<false, true, false>	128,128,128,128
+attn_dl	attn_dl_kernel<true, true, false>	128,128,128,128
+attn_dl	attn_dl_kernel<false, false, true>	128,128,128,128
+attn_rk	prep_rk_kernel	272
+attn_rk	prep_rk_fused_kernel<false>	272
+attn_rk	prep_rk_fused_kernel<true>	272
+attn_rk	out_rk_kernel<(q36k::mxfp8::SfLayout)0>	88
+attn_rk	out_rk_kernel<(q36k::mxfp8::SfLayout)1>	88
+attn_rk	out_rk_kernel<(q36k::mxfp8::SfLayout)2>	88
+attn_rk	rk_commit_kernel	176

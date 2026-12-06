@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "q36-serve-grpc"
+description = "Pure-Rust trtllm.engine.v1 (v1.1) gRPC adaptor for qwen3.6-single-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "q36_serve_grpc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "q36-serve-grpc"
+path = "src/main.rs"
+
+[[bin]]
+name = "q36-adaptor-bench"
+path = "src/bin/q36_adaptor_bench.rs"
+
+[features]
+default = []
+# Real single-GPU Qwen3.6-35B-A3B backend (links q36-model + q36k + q36-cuda; sm_103a GB300 / sm_107a Rubin).
+gpu = ["dep:q36-cuda", "dep:q36k", "dep:q36-model"]
+
+[dependencies]
+q36-sched.workspace = true
+q36-cuda = { workspace = true, optional = true }
+q36k = { workspace = true, optional = true }
+q36-model = { workspace = true, optional = true }
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+foldhash.workspace = true
+futures-util.workspace = true
+libc = "0.2"
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+prost-types = "0.14"
+protox.workspace = true
+tonic-prost-build.workspace = true

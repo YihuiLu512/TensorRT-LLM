@@ -1,0 +1,68 @@
+# Kernels launched by crates/q36k, one per line: cubin, kernel name, parameter sizes in bytes ("-": none).
+# <internal>
+# Kernels of area gdn launched by crates/q36k: one line "<cubin> TAB <kernel key> TAB <parameter sizes>" per
+# kernel of the area's cubins. The union of kernels/*.tsv must equal the kernels of all
+# cubins (manifest.tsv), or the build fails. <parameter sizes>: the byte size of each kernel parameter as crates/q36k
+# launches it (comma-separated, "-" for none); it must equal the cubin's (manifest.tsv), or the build fails (checked
+# again when the cubins load: a CUDA error). build.rs generates crate::cubins::k::<cubin>::<KEY> (key upper-cased,
+# non-alphanumeric runs -> _).
+# Key = demangled name without "(anonymous namespace)::", return type and parameters (as in manifest.tsv).
+# </internal>
+gdn_misc	q36k::gdn::gated_norm_kernel<0, 1>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::gated_norm_kernel<0, 4>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::gated_norm_kernel<1, 1>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::gated_norm_kernel<1, 4>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::gated_norm_kernel<2, 1>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::gated_norm_kernel<2, 4>	8,8,8,8,8,8,8,8,8,8,8,8,8
+gdn_misc	q36k::gdn::prepare_kernel	8,8,8,8,8
+gdn_decode	q36k::gdn::commit_conv_kernel	256
+gdn_decode	q36k::gdn::decode_kernel<0, 1, 7, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 5, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 5, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 6, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 6, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 7, 7, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<0, 7, 7, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 5, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 5, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 6, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 6, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 7, 7, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<1, 7, 7, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 5, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 5, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 6, 6, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 6, 6, true>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 7, 7, false>	128,256
+gdn_decode	q36k::gdn::decode_kernel<2, 7, 7, true>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<0, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<0, 6, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<0, 7, 7>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<0, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<0, 6, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<1, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<1, 6, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<1, 7, 7>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<1, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<1, 6, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<2, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<2, 6, 6>	128,256
+gdn_decode	q36k::gdn::mid_decode_kernel<2, 7, 7>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<2, 5, 6>	128,256
+gdn_decode	q36k::gdn::mid3_decode_kernel<2, 6, 6>	128,256
+gdn_decode	q36k::gdn::prefetch_state_kernel	48,8,4,32
+gdn_decode	q36k::gdn::small_decode_kernel<0, 6>	256
+gdn_decode	q36k::gdn::small_decode_kernel<0, 7>	256
+gdn_decode	q36k::gdn::small_decode_kernel<1, 6>	256
+gdn_decode	q36k::gdn::small_decode_kernel<1, 7>	256
+gdn_decode	q36k::gdn::small_decode_kernel<2, 6>	256
+gdn_decode	q36k::gdn::small_decode_kernel<2, 7>	256
+gdn_prefill	q36k::gdn::chunk_prep_kernel	384
+gdn_prefill	q36k::gdn::chunk_state_kernel<32, 1>	384
+gdn_prefill	q36k::gdn::chunk_state_kernel<32, 2>	384
+gdn_prefill	q36k::gdn::cp_combine_kernel	384
+gdn_prefill	q36k::gdn::cp_prep_kernel	384
+gdn_prefill	q36k::gdn::prefill_conv_kernel<false, 6>	384,4
+gdn_prefill	q36k::gdn::prefill_conv_kernel<false, 12>	384,4
+gdn_prefill	q36k::gdn::prefill_conv_kernel<true, 6>	384,4
+gdn_prefill	q36k::gdn::prefill_conv_kernel<true, 12>	384,4

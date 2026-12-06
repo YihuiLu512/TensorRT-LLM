@@ -1,0 +1,5 @@
+# Translation units of area sample compiled into cubins by csrc/cubins/build.sh (one cubin each).
+# Format: <cubin name> <source, relative to csrc/> [extra nvcc flags...]
+#   cubin name: unique over all units/*.txt, [a-z][a-z0-9_]*; it names the kernel-id module crates/q36k k::<name>.
+#   extra flags are added to the library's device flags (bash words: quoting and ${VAR} expansion work).
+sample sample/sample.cu

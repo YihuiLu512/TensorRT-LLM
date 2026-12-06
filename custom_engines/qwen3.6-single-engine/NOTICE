@@ -1,0 +1,48 @@
+qwen3.6-single-engine
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The source in this repository is licensed under the Apache License, Version 2.0 (LICENSE).
+
+This repository contains code derived from the following projects. Each derived source file names its upstream
+files and states that it was translated and modified in its header.
+
+  FlashInfer, https://github.com/flashinfer-ai/flashinfer (releases 0.7.4, 0.7.2.post1 and 0.6.18.post1, and the
+  trtllm-gen export headers distributed with the 0.7.4 flashinfer-cubin package). Licensed under the Apache License,
+  Version 2.0.
+  Includes TensorRT-LLM components, https://github.com/NVIDIA/TensorRT-LLM, Copyright (c) 1993-2026 NVIDIA
+  CORPORATION & AFFILIATES, licensed under the Apache License, Version 2.0.
+  crates/q36k contains Rust translations of FlashInfer host code, including its TensorRT-LLM components.
+  FlashInfer's NOTICE file contains the following attribution notices:
+
+    FlashInfer
+    Copyright 2025-2026 NVIDIA
+    Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+
+  vLLM, https://github.com/vllm-project/vllm
+  Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0.
+  crates/q36-text follows the vLLM v1 detokenizer (vllm/v1/engine/detokenizer.py).
+  <internal>crates/q36-text/tests/compare_hf.py contains code copied from vllm/v1/engine/detokenizer.py</internal>
+
+This repository also contains data derived from the weights of the following model:
+
+  Qwen3.6-35B-A3B, https://huggingface.co/Qwen/Qwen3.6-35B-A3B (revision 995ad96eacd98c81ed38be0c5b274b04031597b0)
+  Copyright 2026 Alibaba Cloud. Licensed under the Apache License, Version 2.0.
+  crates/q36-model/recipes/e8-wo128 (the built-in RubiKV recipe) holds rotations and scales computed from the
+  model's weights only.
+
+The kernel bundles in bundles/ (binary) contain code from or derived from FlashInfer (including its TensorRT-LLM
+components and prebuilt trtllm-gen cubins), vLLM, CUTLASS, NVIDIA CCCL (CUB and libcu++) and the CUDA Toolkit
+headers, under the licenses above and below:
+
+  CUTLASS and CuTe DSL, https://github.com/NVIDIA/cutlass
+  Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. Licensed under the BSD 3-Clause License.
+  FlashInfer's CuTe DSL kernels: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. Licensed under the BSD
+  3-Clause License.
+
+THIRD_PARTY_NOTICES.txt contains the full license texts and copyright notices of these and the other third-party
+components included in this release. The repository and each kernel bundle carry a copy.
+<internal>
+
+Binaries built from this repository embed the kernel bundle and statically link the CUDA runtime, distributed under
+the NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/).
+</internal>

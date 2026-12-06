@@ -1,0 +1,9 @@
+[package]
+name = "q36-cuda"
+description = "Raw FFI to the CUDA runtime/driver (no bindgen) and safe wrappers: device, streams, events, buffers, graphs, modules"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

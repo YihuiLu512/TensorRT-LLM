@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+# Host-only CPU build (zero CUDA, zero cubins):
+#   cargo build -p q36-serve-grpc
+#   cargo test  -p q36-sched -p q36-serve-grpc
+# GPU build (sm_103a GB300 / sm_107a Rubin):
+#   Q36K_CUBIN_DIR=<bundle> cargo build --release -p q36-serve-grpc --features gpu
+members = [
+    "crates/q36-sched",
+    "crates/q36-cuda",
+    "crates/q36k",
+    "crates/q36-model",
+    "adaptor",
+]
+default-members = [
+    "crates/q36-sched",
+    "adaptor",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.3.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+q36-cuda = { path = "crates/q36-cuda" }
+q36k = { path = "crates/q36k" }
+q36-model = { path = "crates/q36-model" }
+q36-sched = { path = "crates/q36-sched" }
+anyhow = "1"
+foldhash = "0.1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+half = "2"
+bytes = "1"
+futures-util = "0.3"
+tokio-stream = "0.1"
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-health = "0.14"
+tonic-prost-build = "0.14"
+protox = "0.9"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 16

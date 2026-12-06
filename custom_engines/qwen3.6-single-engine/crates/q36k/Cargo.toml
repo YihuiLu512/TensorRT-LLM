@@ -1,0 +1,11 @@
+[package]
+name = "q36k"
+description = "Kernel host crate: embeds the kernel cubins, loads them with the CUDA driver (cuLibrary*) and launches them with cuLaunchKernelEx"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# JSON metainfo blobs (crate::blobs::json): trtllm-gen kernel tables for the attn / gemm / moe areas.
+serde.workspace = true
+serde_json.workspace = true
